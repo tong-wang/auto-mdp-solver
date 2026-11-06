@@ -29,7 +29,7 @@ from pathlib import Path
 from mdp_agent.backends import BACKENDS, ExecResult
 from mdp_agent.brains import Brain, make_brain
 from mdp_agent.bundle import STALL_FILE, Bundle, BundleError, format_duration
-from mdp_agent.events import estimate_cost_usd, total_tokens
+from mdp_agent.events import estimate_cost_usd, host_total_tokens, total_tokens
 
 EXIT_COMPLETE = 0
 EXIT_BUNDLE = 2
@@ -37,6 +37,10 @@ EXIT_STALL = 3
 EXIT_CAP = 4
 EXIT_BRAIN = 5
 EXIT_INCOMPLETE = 6
+
+# web calls in these stages are protocol violations for a blind run: the RL
+# part is built from the IR, the skills and the plugin only
+WEB_FORBIDDEN = ("solve", "escalate", "interpret", "package")
 
 STATUS_OF = {
     EXIT_COMPLETE: "complete", EXIT_BUNDLE: "bundle", EXIT_STALL: "stall",
@@ -188,6 +192,15 @@ def compose_prompt(bundle: Bundle, skill: str) -> str:
         "harness and the domain extra; use it for every command and do not "
         "create or install into another environment.",
         "",
+        "The web, by stage. During `mdp-build` you may search and fetch for "
+        "benchmark sources and policy-class vocabulary (a paper's DP, a "
+        "published heuristic) — and you write them from the source's "
+        "mathematics, never by copying code from a fetched page or repository. "
+        "From `mdp-solve` on (`mdp-escalate`, `mdp-interpret`, `mdp-package` "
+        "included) do not search or fetch at all: the RL solution is built from "
+        "the IR, the skills and the plugin only. Every web call is logged with "
+        "the stage it fell in.",
+        "",
         "Finish with the conductor's final report; a run is complete only when "
         f"`mdp_stage {n} --for package` passes and `{n}/{n}_policy.py` exists.",
     ]
@@ -310,6 +323,7 @@ def run_bundle(
     tokens_cap = bundle.caps.tokens
     cache_cap = bundle.caps.cache_read_tokens
     warnings: list[str] = list(brain.cautions())
+    stage = ["pre-build"]  # the op whose entry gate ran last: what a web call falls in
     progress = {"status": "running", "t": 0.0, "events": 0, "gates": [],
                 "last": None, "tokens": {}, "last_call": None, "warnings": warnings}
     last_written = [-1e9]
@@ -336,6 +350,10 @@ def run_bundle(
         def on_line(line: str, t: float) -> str | None:
             new = brain.parse(line, t)
             for ev in new:
+                if ev["kind"] == "gate" and ev.get("op"):
+                    stage[0] = ev["op"]
+                if ev["kind"] in ("tool_call", "gate", "stall_ask"):
+                    ev["stage"] = stage[0]
                 ev_out.write(json.dumps(ev, sort_keys=True) + "\n")
             events.extend(new)
             progress["events"] = len(events)
@@ -355,6 +373,13 @@ def run_bundle(
                     force = True
                 elif ev["kind"] in ("tool_call", "stall_ask"):
                     progress["last"] = ev.get("name")
+                if ev.get("web"):
+                    progress["web_calls"] = progress.get("web_calls", 0) + 1
+                    if ev["stage"] in WEB_FORBIDDEN:
+                        warnings.append(f"web in {ev['stage']}: {ev.get('name')} {ev.get('target')}"[:300])
+                elif ev.get("network"):
+                    progress["network_calls"] = progress.get("network_calls", 0) + 1
+                    warnings.append(f"network: {ev.get('name')} {ev.get('command') or ev.get('summary')}"[:300])
                 elif ev["kind"] == "note":
                     warnings.append(f"{ev.get('note')}: {ev.get('detail')}")
                 elif ev["kind"] == "usage":
@@ -380,6 +405,12 @@ def run_bundle(
     progress["status"] = STATUS_OF[code]
     write_progress(exec_result.elapsed_s, force=True)
     tokens = total_tokens(events)
+    tokens_host = host_total_tokens(events)
+    if tokens_host and tokens["total"] and abs(tokens_host["total"] - tokens["total"]) > 0.05 * tokens["total"]:
+        warnings.append(
+            f"token accounting: per-call sum {tokens['total']:,} vs the host's session "
+            f"total {tokens_host['total']:,} — the sum is what the caps acted on"
+        )
     host_cost = results[-1].get("cost_usd") if results else None
     if host_cost is not None:
         cost, cost_source = host_cost, "host"
@@ -395,7 +426,13 @@ def run_bundle(
         "stopped_by": exec_result.stopped_by,
         "session_id": (inits[0].get("session_id") if inits else None),
         "model_reported": (inits[0].get("model") if inits else None),
-        "tokens": tokens,
+        "network_calls": sum(1 for e in events if e.get("network") and not e.get("web")),
+        "web_calls": sum(1 for e in events if e.get("web")),
+        "web_in_solve": sum(1 for e in events if e.get("web") and e.get("stage") in WEB_FORBIDDEN),
+        "web": [{"t": round(e["t"], 1), "stage": e.get("stage"), "tool": e.get("name"),
+                 "target": e.get("target")} for e in events if e.get("web")],
+        "tokens": tokens,            # per-call sum, deduplicated by message id: what the caps act on
+        "tokens_host": tokens_host,  # the host's own session total, when the run ended on its own
         "cost_usd": cost,
         "num_turns": (results[-1].get("num_turns") if results else None),
     })

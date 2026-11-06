@@ -22,6 +22,7 @@ from mdp_agent import (
     BundleError, load_bundle, run_bundle,
 )
 from mdp_agent import run as run_mod
+from mdp_agent import bundle as bundle_mod
 from mdp_agent.bundle import parse_duration
 from mdp_agent.brains import ClaudePrintBrain, CodexBrain, make_brain
 from mdp_agent.events import (
@@ -82,6 +83,21 @@ FAKE_BRAIN = textwrap.dedent('''
                       usage={"input_tokens": 10, "output_tokens": 30,
                              "cache_read_input_tokens": 190000, "cache_creation_input_tokens": 500})
         time.sleep(3)
+        result()
+    elif mode == "network":
+        # a web fetch during build (allowed), a gate into solve, then a web
+        # search in solve (violation) and a shell curl (denied by flag in a
+        # real host; here it just runs)
+        assistant([{"type": "tool_use", "id": "w1", "name": "WebFetch",
+                    "input": {"url": "https://example.org/paper"}}])
+        assistant([{"type": "tool_use", "id": "g2", "name": "Bash",
+                    "input": {"command": "$MDP_SOLVER_PYTHON -m mdp_stage %s --for solve" % name}}])
+        assistant([{"type": "tool_use", "id": "w2", "name": "WebSearch",
+                    "input": {"query": "secretary problem code github"}}])
+        assistant([{"type": "tool_use", "id": "w3", "name": "Bash",
+                    "input": {"command": "curl -s https://example.org/x"}}])
+        assistant([{"type": "tool_use", "id": "w4", "name": "Bash",
+                    "input": {"command": "python x.py"}}])
         result()
     elif mode == "max_turns":
         result(subtype="error_max_turns", is_error=True)
@@ -418,8 +434,55 @@ def test_claude_brain_argv_and_skill(bundle_dir, plugin_dir):
     assert a[a.index("--max-turns") + 1] == "50" and a[a.index("--max-budget-usd") + 1] == "3.5"
     assert a[a.index("--model") + 1] == "m-1" and a[-2:] == ["--settings", "x.json"]
     assert a[a.index("--effort") + 1] == "high"
+    denied = a[a.index("--disallowedTools") + 1]
+    assert "Bash(curl *)" in denied and "Bash(git clone *)" in denied and "WebSearch" not in denied
+    assert brain.describe()["tools_denied"] == list(bundle_mod.DEFAULT_TOOLS_DENIED)
     assert launch.env["HOME"] == "/h"
     assert brain.describe()["effort"] == "high"
+
+
+def test_tools_denied_is_configurable_and_empty_means_no_flag(bundle_dir, plugin_dir):
+    b = _with_brain(bundle_dir, host="claude", plugin_dir=str(plugin_dir), model="m", effort="high",
+                    tools_denied=[])
+    a = make_brain(b).launch("P", bundle_dir, {}).argv
+    assert "--disallowedTools" not in a
+    b = _with_brain(bundle_dir, host="claude", plugin_dir=str(plugin_dir), model="m", effort="high",
+                    tools_denied=["WebSearch", "WebFetch", "Bash(curl *)"])
+    a = make_brain(b).launch("P", bundle_dir, {}).argv
+    assert a[a.index("--disallowedTools") + 1] == "WebSearch,WebFetch,Bash(curl *)"
+
+
+def test_network_calls_are_counted_and_warned(bundle_dir, tmp_path):
+    from mdp_agent.events import is_network_command
+
+    assert is_network_command("curl -s https://x") and is_network_command("pip install scipy")
+    assert is_network_command("$P -m pip install -r r.txt") and is_network_command("git clone a b")
+    assert not is_network_command("$P -m mdp_stage tiny --for build")
+    assert not is_network_command("python inv_single_ppo_train.py --steps 2000000")
+    web = json.dumps({"type": "assistant", "message": {"id": "m9", "content": [
+        {"type": "tool_use", "id": "w", "name": "WebSearch", "input": {"query": "secretary problem"}}]}})
+    (ev,) = events_from_claude_line(web, 1.0)
+    assert ev["network"] is True
+    job = json.loads((bundle_dir / "job.json").read_text())
+    job["brain"]["argv"][-1] = "network"
+    (bundle_dir / "job.json").write_text(json.dumps(job))
+    _, run_dir = _run(load_bundle(bundle_dir), tmp_path / "runs")
+    m = _manifest(run_dir)
+    assert m["web_calls"] == 2 and m["web_in_solve"] == 1 and m["network_calls"] == 1
+    assert [w["stage"] for w in m["web"]] == ["build", "solve"]
+    assert m["web"][0]["target"] == "https://example.org/paper"
+    assert sum("web in solve" in w for w in m["warnings"]) == 1
+    assert sum("network:" in w for w in m["warnings"]) == 1
+    row = row_for(run_dir)
+    assert (row["web_calls"], row["web_in_solve"], row["network_calls"]) == (2, 1, 1)
+    stages = [e.get("stage") for e in _events(run_dir) if e["kind"] in ("tool_call", "gate")]
+    assert stages[:2] == ["build", "build"]  # a gate is tagged with the op it opens; the fetch follows in build
+
+
+def test_prompt_states_the_web_rule_by_stage(bundle_dir):
+    prompt = run_mod.compose_prompt(load_bundle(bundle_dir), "auto-mdp-solver:mdp-solver")
+    assert "During `mdp-build` you may search and fetch" in prompt
+    assert "never by copying code" in prompt and "From `mdp-solve` on" in prompt
 
 
 def test_claude_brain_needs_a_plugin_dir(bundle_dir, monkeypatch):
@@ -608,6 +671,49 @@ def test_codex_stream_normalization():
     err = json.dumps({"type": "item.completed", "item": {"id": "e", "type": "error", "message": "cfg"}})
     (ev,) = events_from_codex_line(err, 0.5)
     assert ev["kind"] == "note" and ev["note"] == "host_error"
+
+
+def test_usage_is_counted_once_per_message_id():
+    """Claude Code emits one assistant line per content block, each with the
+    whole message's usage under the same message id (secretary run 1: every
+    usage event came in identical pairs — the sum was double)."""
+    def line(mid, blocks):
+        return json.dumps({"type": "assistant", "message": {"id": mid, "content": blocks,
+                           "usage": {"input_tokens": 2, "output_tokens": 8,
+                                     "cache_read_input_tokens": 11266, "cache_creation_input_tokens": 10387}}})
+    evs = events_from_claude_line(line("msg_1", [{"type": "text", "text": "a"}]), 1.0)
+    evs += events_from_claude_line(line("msg_1", [{"type": "tool_use", "id": "t", "name": "Read", "input": {}}]), 1.0)
+    evs += events_from_claude_line(line("msg_2", [{"type": "text", "text": "b"}]), 2.0)
+    assert sum(1 for e in evs if e["kind"] == "usage") == 3
+    tot = total_tokens(evs)
+    assert tot["calls"] == 2 and tot["cache_read"] == 2 * 11266 and tot["fresh"] == 2 * (2 + 8 + 10387)
+    # events without an id (another host's stream) are never collapsed
+    anon = [{"kind": "usage", "input": 1, "output": 1, "cache_read": 0, "cache_create": 0}] * 3
+    assert total_tokens(anon)["calls"] == 3
+
+
+def test_host_session_total_is_read_from_the_result_event():
+    from mdp_agent.events import host_total_tokens
+
+    claude = json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 2,
+                         "total_cost_usd": 0.2, "duration_ms": 5, "session_id": "s", "result": "ok",
+                         "usage": {"input_tokens": 34, "output_tokens": 83,
+                                   "cache_read_input_tokens": 38717, "cache_creation_input_tokens": 10456}})
+    tot = host_total_tokens(events_from_claude_line(claude, 1.0))
+    assert tot == {"input": 34, "output": 83, "cache_read": 38717, "cache_create": 10456,
+                   "fresh": 10573, "total": 49290}
+    codex = json.dumps({"type": "turn.completed", "usage": {"input_tokens": 50, "cached_input_tokens": 20,
+                        "cache_write_input_tokens": 5, "output_tokens": 7}})
+    assert host_total_tokens(events_from_codex_line(codex, 1.0))["total"] == 62
+    assert host_total_tokens([]) is None
+
+
+def test_manifest_cross_checks_sum_against_host_total(bundle_dir, tmp_path):
+    b = _set_mode(bundle_dir, "stall_file")  # the fake's result event carries no usage
+    _, run_dir = _run(b, tmp_path / "runs")
+    m = _manifest(run_dir)
+    assert m["tokens_host"] is None and m["tokens"]["total"] == 120
+    assert not any("token accounting" in w for w in m["warnings"])
 
 
 def test_claude_result_records_denials():

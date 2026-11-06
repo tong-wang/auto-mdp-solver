@@ -30,6 +30,13 @@ import shlex
 
 ASK_TOOLS = {"AskUserQuestion"}
 SHELL_TOOLS = {"Bash"}
+WEB_TOOLS = {"WebSearch", "WebFetch"}
+# a shell command that reaches out: what the row's network_calls counts
+_NETWORK = re.compile(
+    r"\b(curl|wget|git\s+clone|git\s+fetch|git\s+pull|pip3?\s+install|uv\s+pip\s+install|"
+    r"npm\s+install|apt(-get)?\s+install|conda\s+install|ssh|scp|rsync)\b|https?://",
+    re.IGNORECASE,
+)
 _GATE = re.compile(r"-m\s+mdp_stage\s+(\S+)(?:.*?--for\s+(\w+))?")
 SNIPPET = 200
 
@@ -49,6 +56,10 @@ def _result_text(block: dict) -> str:
             x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text"
         )
     return ""
+
+
+def is_network_command(command: str) -> bool:
+    return bool(_NETWORK.search(command or ""))
 
 
 def gate_from_command(command: str) -> tuple[str, str | None] | None:
@@ -102,14 +113,22 @@ def events_from_claude_line(line: str, t: float) -> list[dict]:
                     if gate:
                         ev["kind"] = "gate"
                         ev["domain"], ev["op"] = gate
+                    if is_network_command(cmd):
+                        ev["network"] = True
+                if name in WEB_TOOLS:
+                    ev["network"] = True
+                    ev["web"] = True
+                    ev["target"] = str(inp.get("url") or inp.get("query") or "") if isinstance(inp, dict) else ""
                 if name in ASK_TOOLS:
                     ev["kind"] = "stall_ask"
                     ev["question"] = _snip(json.dumps(inp, sort_keys=True), 2000)
                 out.append(ev)
         usage = msg.get("usage")
         if isinstance(usage, dict):
+            # one assistant line per content block, each carrying the whole
+            # message's usage under the same message id — count it once
             out.append({
-                "t": t, "kind": "usage",
+                "t": t, "kind": "usage", "message_id": msg.get("id"),
                 "input": int(usage.get("input_tokens") or 0),
                 "output": int(usage.get("output_tokens") or 0),
                 "cache_read": int(usage.get("cache_read_input_tokens") or 0),
@@ -182,6 +201,8 @@ def events_from_codex_line(line: str, t: float) -> list[dict]:
                 if gate:
                     ev["kind"] = "gate"
                     ev["domain"], ev["op"] = gate
+                if is_network_command(cmd):
+                    ev["network"] = True
                 out.append(ev)
             else:
                 code = item.get("exit_code")
@@ -223,11 +244,45 @@ def total_tokens(events: list[dict]) -> dict:
     exemplars) and is reported beside it, bounded by its own cap.
     ``total`` is everything processed."""
     tot = {"input": 0, "output": 0, "cache_read": 0, "cache_create": 0, "calls": 0}
+    seen: set = set()
     for ev in events:
         if ev.get("kind") == "usage":
+            mid = ev.get("message_id")
+            if mid:
+                if mid in seen:
+                    continue
+                seen.add(mid)
             tot["calls"] += 1
             for k in ("input", "output", "cache_read", "cache_create"):
                 tot[k] += int(ev.get(k) or 0)
+    tot["fresh"] = tot["input"] + tot["output"] + tot["cache_create"]
+    tot["total"] = tot["fresh"] + tot["cache_read"]
+    return tot
+
+
+def host_total_tokens(events: list[dict]) -> dict | None:
+    """The host's own session total from the result event (Claude: the
+    ``usage`` block; Codex: the turn's usage), in the same keys as
+    ``total_tokens`` — the authoritative figure for a run that ended on
+    its own, and the cross-check for the per-call sum."""
+    results = [e for e in events if e.get("kind") == "result"]
+    if not results:
+        return None
+    u = results[-1].get("usage") or {}
+    if not u:
+        return None
+    if "input_tokens" in u and "cache_read_input_tokens" in u:      # Claude
+        tot = {"input": int(u.get("input_tokens") or 0),
+               "output": int(u.get("output_tokens") or 0),
+               "cache_read": int(u.get("cache_read_input_tokens") or 0),
+               "cache_create": int(u.get("cache_creation_input_tokens") or 0)}
+    elif "input_tokens" in u:                                         # Codex
+        tot = {"input": int(u.get("input_tokens") or 0) - int(u.get("cached_input_tokens") or 0),
+               "output": int(u.get("output_tokens") or 0),
+               "cache_read": int(u.get("cached_input_tokens") or 0),
+               "cache_create": int(u.get("cache_write_input_tokens") or 0)}
+    else:
+        return None
     tot["fresh"] = tot["input"] + tot["output"] + tot["cache_create"]
     tot["total"] = tot["fresh"] + tot["cache_read"]
     return tot

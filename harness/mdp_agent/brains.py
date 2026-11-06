@@ -74,7 +74,8 @@ class Brain:
         return events_from_claude_line(line, t)
 
     def describe(self) -> dict:
-        return {"host": self.host, "model": self.bundle.brain.model}
+        return {"host": self.host, "model": self.bundle.brain.model,
+                "tools_denied": list(self.bundle.brain.tools_denied)}
 
 
 def _plugin_dir(bundle: Bundle) -> tuple[Path, dict]:
@@ -164,6 +165,8 @@ class ClaudePrintBrain(Brain):
             argv += ["--model", self.bundle.brain.model]
         if self.bundle.brain.effort:
             argv += ["--effort", self.bundle.brain.effort]
+        if self.bundle.brain.tools_denied:
+            argv += ["--disallowedTools", ",".join(self.bundle.brain.tools_denied)]
         argv += self.bundle.brain.extra_args
         env = dict(base_env)
         env.update(self.bundle.brain.env)
@@ -173,6 +176,7 @@ class ClaudePrintBrain(Brain):
         return {
             "host": self.host, "model": self.bundle.brain.model,
             "effort": self.bundle.brain.effort,
+            "tools_denied": list(self.bundle.brain.tools_denied),
             "plugin_dir": str(self.plugin_dir), "plugin_version": self.plugin_version(),
             "skill": self.skill_name(),
         }
@@ -209,6 +213,7 @@ class CommandBrain(Brain):
     def describe(self) -> dict:
         return {"host": self.host, "model": self.bundle.brain.model,
                 "effort": self.bundle.brain.effort,
+                "tools_denied": list(self.bundle.brain.tools_denied),
                 "argv": list(self.bundle.brain.argv), "stream": self.bundle.brain.stream}
 
 
@@ -274,6 +279,8 @@ class CodexBrain(Brain):
         return {
             "host": self.host, "model": self.bundle.brain.model,
             "effort": self.bundle.brain.effort,
+            "tools_denied": list(self.bundle.brain.tools_denied),
+            "tools_denied_enforced": False,
             "plugin_dir": str(self.plugin_dir), "plugin_version": self.plugin_version(),
             "skill": self.skill_name(),
         }

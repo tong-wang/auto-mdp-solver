@@ -12,6 +12,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 DRAFT_RUNPLAN = "{name}.runplan.draft.json"
+# The web is allowed during mdp-build (benchmark sources, policy-class
+# vocabulary — written from the mathematics, never from fetched code) and
+# forbidden from mdp-solve on; the prompt states that rule, every web call is
+# tagged with the stage it fell in, and `web_in_solve` is the paper's
+# protocol-violation count. What is denied outright is the shell's way of
+# pulling code in: the host's permission-rule syntax, matched on the command.
+DEFAULT_TOOLS_DENIED = (
+    "Bash(curl *)", "Bash(wget *)", "Bash(git clone *)", "Bash(git fetch *)",
+    "Bash(git pull *)", "Bash(pip install *)", "Bash(pip3 install *)",
+    "Bash(uv pip install *)", "Bash(npm install *)",
+)
 STALL_FILE = "STALL.md"
 
 _DURATION = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$")
@@ -95,6 +106,7 @@ class BrainSpec:
     stream: str = "claude"  # which stream shape a ``command`` brain emits
     effort: str | None = None  # reasoning effort, as the host names it
     rates: dict[str, float] | None = None  # USD per M tokens, for a cost estimate when the host reports none
+    tools_denied: list[str] = field(default_factory=lambda: list(DEFAULT_TOOLS_DENIED))
 
 
 @dataclass
@@ -171,7 +183,7 @@ def _brain(raw: dict) -> BrainSpec:
     host = raw.get("host", "claude")
     if not isinstance(host, str) or not host:
         raise BundleError("brain.host must be a non-empty string")
-    for key in ("argv", "extra_args"):
+    for key in ("argv", "extra_args", "tools_denied"):
         v = raw.get(key, [])
         if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
             raise BundleError(f"brain.{key} must be a list of strings")
@@ -209,6 +221,7 @@ def _brain(raw: dict) -> BrainSpec:
         stream=stream,
         effort=effort,
         rates=rates,
+        tools_denied=list(raw["tools_denied"]) if "tools_denied" in raw else list(DEFAULT_TOOLS_DENIED),
     )
 
 

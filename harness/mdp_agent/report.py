@@ -10,14 +10,14 @@ import json
 from pathlib import Path
 
 from mdp_agent.bundle import STALL_FILE
-from mdp_agent.run import EVENTS, MANIFEST, STALL_JSON
+from mdp_agent.run import EVENTS, MANIFEST, STALL_JSON, WEB_FORBIDDEN
 
 OPS = ("build", "solve", "escalate", "interpret", "package")
 
 COLUMNS = [
     "run_id", "name", "variant", "host", "model", "plugin_version", "status",
     "exit_code", "reason", "wall_s", "turns", "tool_calls", "shell_calls",
-    "gate_calls", "failed_tool_calls",
+    "gate_calls", "failed_tool_calls", "network_calls", "web_calls", "web_in_solve",
     *[f"t_{op}" for op in OPS],
     "tokens_fresh", "tokens_in", "tokens_out", "tokens_cache_read", "tokens_cache_create",
     "model_calls", "cost_usd", "cost_source", "runplan_target", "result_runs",
@@ -54,7 +54,10 @@ def row_for(run_dir: str | Path) -> dict:
     name = manifest.get("name", "")
     domain = run_dir / name
     brain = manifest.get("brain") or {}
-    tokens = manifest.get("tokens") or {}
+    # the host's session total when it exists (a run that ended on its own),
+    # else the launcher's per-call sum
+    tokens = manifest.get("tokens_host") or manifest.get("tokens") or {}
+    tokens = {**(manifest.get("tokens") or {}), **tokens}
     calls = [e for e in events if e.get("kind") in ("tool_call", "gate", "stall_ask")]
     gates = [e for e in events if e.get("kind") == "gate" and e.get("op")]
     first_gate = {}
@@ -97,6 +100,9 @@ def row_for(run_dir: str | Path) -> dict:
         "tool_calls": len(calls),
         "shell_calls": sum(1 for e in calls if "command" in e),
         "gate_calls": len(gates), "failed_tool_calls": failed,
+        "network_calls": sum(1 for e in events if e.get("network") and not e.get("web")),
+        "web_calls": sum(1 for e in events if e.get("web")),
+        "web_in_solve": sum(1 for e in events if e.get("web") and e.get("stage") in WEB_FORBIDDEN),
         **{f"t_{op}": (round(first_gate[op], 1) if op in first_gate else None) for op in OPS},
         "tokens_fresh": tokens.get("fresh"),
         "tokens_in": tokens.get("input"), "tokens_out": tokens.get("output"),
