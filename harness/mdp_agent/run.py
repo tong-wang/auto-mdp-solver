@@ -28,7 +28,7 @@ from pathlib import Path
 
 from mdp_agent.backends import BACKENDS, ExecResult
 from mdp_agent.brains import Brain, make_brain
-from mdp_agent.bundle import STALL_FILE, Bundle, format_duration
+from mdp_agent.bundle import STALL_FILE, Bundle, BundleError, format_duration
 from mdp_agent.events import total_tokens
 
 EXIT_COMPLETE = 0
@@ -44,6 +44,7 @@ STATUS_OF = {
 }
 
 MANIFEST = "manifest.json"
+PROGRESS = "progress.json"
 TRANSCRIPT = "transcript.jsonl"
 EVENTS = "events.jsonl"
 STDERR = "brain.stderr"
@@ -53,6 +54,68 @@ FINAL_GATE = "gate_final.txt"
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# what ENVIRONMENT.md's `ENV OK` probe requires — the launcher runs the same
+# check on the interpreter it hands the brain, so a missing extra fails the
+# run before the manifest says it started rather than minutes into it
+CORE_MODULES = ("mdp_ir", "mdp_conformance", "mdp_gates", "mdp_tuning", "mdp_stage",
+                "numpy", "pydantic", "gymnasium", "optuna")
+DOMAIN_MODULES = ("stable_baselines3", "sb3_contrib", "torch", "pandas", "tensorboard")
+
+_PROBE = r"""
+import importlib.metadata as md, importlib.util as u, json, sys
+mods = %r
+miss = [m for m in mods if u.find_spec(m) is None]
+try:
+    v = md.version("auto-mdp-solver")
+except md.PackageNotFoundError:
+    v = None
+print(json.dumps({"python": sys.version.split()[0], "ok": sys.version_info >= (3, 12),
+                  "missing": miss, "harness_version": v}))
+"""
+
+
+def probe_interpreter(python: str, *, need_domain: bool = True) -> dict:
+    """Run the environment probe under ``python``. Never raises: an
+    unusable interpreter is reported as ``{"error": ...}``."""
+    import subprocess
+
+    mods = CORE_MODULES + (DOMAIN_MODULES if need_domain else ())
+    try:
+        r = subprocess.run([python, "-I", "-c", _PROBE % (mods,)], capture_output=True,
+                           text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
+    if r.returncode != 0:
+        return {"error": (r.stderr or r.stdout).strip()[-500:]}
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"error": f"unreadable probe output: {r.stdout[-200:]!r}"}
+
+
+def preflight(bundle: Bundle, brain: Brain, python: str) -> list[str]:
+    """Everything that would make the launch meaningless. Empty = go."""
+    problems = list(brain.preflight())
+    env = probe_interpreter(python)
+    if "error" in env:
+        problems.append(f"interpreter {python}: {env['error']}")
+        return problems
+    if not env.get("ok"):
+        problems.append(f"interpreter {python} is Python {env.get('python')}; need >= 3.12")
+    if env.get("missing"):
+        problems.append(
+            f"interpreter {python} lacks {', '.join(env['missing'])} — install "
+            "auto-mdp-solver[domain] into it (ENVIRONMENT.md); the brain must not"
+        )
+    hv, pv = env.get("harness_version"), brain.plugin_version()
+    if hv and pv and hv != pv:
+        problems.append(
+            f"harness {hv} under {python} but plugin {pv} at the brain's plugin dir — "
+            "the skills pin the harness to their own version"
+        )
+    return problems
 
 
 def compose_prompt(bundle: Bundle, skill: str) -> str:
@@ -194,6 +257,7 @@ def run_bundle(
     interpreter: str | None = None,
     backend: str = "local",
     brain: Brain | None = None,
+    skip_preflight: bool = False,
 ) -> tuple[int, Path]:
     """Execute one run. Returns (exit code, run folder). Raises only on a
     problem with the launch itself (bad backend, unwritable folder) — every
@@ -203,14 +267,19 @@ def run_bundle(
         backend_cls = BACKENDS[backend]
     except KeyError:
         raise ValueError(f"unknown backend {backend!r}; known: {', '.join(sorted(BACKENDS))}") from None
+    python = interpreter or os.environ.get("MDP_SOLVER_PYTHON") or sys.executable
+    if not skip_preflight:
+        problems = preflight(bundle, brain, python)
+        if problems:
+            raise BundleError("preflight: " + "; ".join(problems))
     run_id = run_id or f"{bundle.name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
     run_dir = Path(out_dir).resolve() / run_id
     if run_dir.exists():
         raise FileExistsError(f"run folder {run_dir} already exists")
     run_dir.mkdir(parents=True)
     shutil.copytree(bundle.domain_dir, run_dir / bundle.name)
-    python = interpreter or os.environ.get("MDP_SOLVER_PYTHON") or sys.executable
-    skill = getattr(brain, "skill_name", lambda: "auto-mdp-solver:mdp-solver")()
+    brain.prepare(run_dir)
+    skill = brain.skill_name()
     prompt = compose_prompt(bundle, skill)
     (run_dir / "prompt.md").write_text(prompt + "\n")
 
@@ -232,6 +301,19 @@ def run_bundle(
 
     events: list[dict] = []
     tokens_cap = bundle.caps.tokens
+    warnings: list[str] = []
+    progress = {"status": "running", "t": 0.0, "events": 0, "gates": [],
+                "last": None, "tokens": 0, "warnings": warnings}
+    last_written = [-1e9]
+
+    def write_progress(t: float, force: bool = False) -> None:
+        # a human watching a job reads this, not the transcript: every gate,
+        # else at most every 15 s
+        if force or t - last_written[0] >= 15:
+            progress["t"] = round(t, 1)
+            progress["tokens"] = total_tokens(events)["total"]
+            _write_json(run_dir / PROGRESS, progress)
+            last_written[0] = t
 
     with open(run_dir / EVENTS, "a", buffering=1) as ev_out:
 
@@ -240,6 +322,26 @@ def run_bundle(
             for ev in new:
                 ev_out.write(json.dumps(ev, sort_keys=True) + "\n")
             events.extend(new)
+            progress["events"] = len(events)
+            force = False
+            for ev in new:
+                if ev["kind"] == "init":
+                    if ev.get("skills") and skill not in ev["skills"]:
+                        warnings.append(
+                            f"the host lists no skill {skill!r} at init — the "
+                            "conductor did not load; its skills: "
+                            + ", ".join(ev["skills"][:12])
+                        )
+                    force = True
+                elif ev["kind"] == "gate":
+                    progress["gates"].append({"t": round(t, 1), "op": ev.get("op")})
+                    progress["last"] = f"gate --for {ev.get('op')}"
+                    force = True
+                elif ev["kind"] in ("tool_call", "stall_ask"):
+                    progress["last"] = ev.get("name")
+                elif ev["kind"] == "note":
+                    warnings.append(f"{ev.get('note')}: {ev.get('detail')}")
+            write_progress(t, force)
             if tokens_cap and any(e["kind"] == "usage" for e in new):
                 if total_tokens(events)["total"] > tokens_cap:
                     return "tokens"
@@ -253,7 +355,10 @@ def run_bundle(
     code, reason = classify(run_dir, bundle, exec_result, events)
     results = [e for e in events if e.get("kind") == "result"]
     inits = [e for e in events if e.get("kind") == "init"]
+    progress["status"] = STATUS_OF[code]
+    write_progress(exec_result.elapsed_s, force=True)
     manifest.update({
+        "warnings": warnings,
         "ended": _now(), "status": STATUS_OF[code], "exit_code": code,
         "reason": reason, "elapsed_s": round(exec_result.elapsed_s, 1),
         "brain_returncode": exec_result.returncode,

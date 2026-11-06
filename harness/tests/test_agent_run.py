@@ -23,7 +23,10 @@ from mdp_agent import (
 )
 from mdp_agent import run as run_mod
 from mdp_agent.bundle import parse_duration
-from mdp_agent.events import events_from_claude_line, gate_from_command, total_tokens
+from mdp_agent.brains import ClaudePrintBrain, CodexBrain, make_brain
+from mdp_agent.events import (
+    events_from_claude_line, events_from_codex_line, gate_from_command, total_tokens,
+)
 from mdp_agent.report import COLUMNS, row_for, tsv
 from mdp_agent.__main__ import main as cli_main
 
@@ -84,6 +87,19 @@ FAKE_BRAIN = textwrap.dedent('''
         assistant([{"type": "tool_use", "id": "t3", "name": "Bash",
                     "input": {"command": "python -m mdp_stage %s --for package" % name}}])
         result()
+    elif mode == "codex":
+        # the Codex exec --json shape, as captured 2026-11-06
+        emit({"type": "thread.started", "thread_id": "th-1"})
+        emit({"type": "turn.started"})
+        emit({"type": "item.started", "item": {"id": "i1", "type": "command_execution",
+              "command": "/bin/bash -lc '$MDP_SOLVER_PYTHON -m mdp_stage %s --for build'" % name,
+              "aggregated_output": "", "exit_code": None, "status": "in_progress"}})
+        emit({"type": "item.completed", "item": {"id": "i1", "type": "command_execution",
+              "command": "x", "aggregated_output": "PASS", "exit_code": 0, "status": "completed"}})
+        pathlib.Path(name, "STALL.md").write_text("Codex needs the target confirmed.")
+        emit({"type": "item.completed", "item": {"id": "i2", "type": "agent_message", "text": "stalled"}})
+        emit({"type": "turn.completed", "usage": {"input_tokens": 300, "cached_input_tokens": 100,
+              "cache_write_input_tokens": 0, "output_tokens": 20, "reasoning_output_tokens": 0}})
     else:
         raise SystemExit("unknown mode " + mode)
 ''')
@@ -126,6 +142,11 @@ def _set_mode(bundle_dir, mode, **caps):
     job["caps"].update(caps)
     (bundle_dir / "job.json").write_text(json.dumps(job))
     return load_bundle(bundle_dir)
+
+
+def _run(b, out, **kw):
+    kw.setdefault("skip_preflight", True)
+    return run_bundle(b, out, **kw)
 
 
 def _manifest(run_dir):
@@ -192,7 +213,7 @@ def test_prompt_names_skill_first_and_states_caps(bundle_dir):
 
 def test_stall_file_is_the_result(bundle_dir, tmp_path):
     b = _set_mode(bundle_dir, "stall_file")
-    code, run_dir = run_bundle(b, tmp_path / "runs", run_id="r1")
+    code, run_dir = _run(b, tmp_path / "runs", run_id="r1")
     assert code == EXIT_STALL
     stall = json.loads((run_dir / "stall.json").read_text())
     assert stall["source"] == "stall_file" and "target scenario" in stall["question"]
@@ -203,14 +224,14 @@ def test_stall_file_is_the_result(bundle_dir, tmp_path):
 
 def test_ask_tool_call_is_a_stall(bundle_dir, tmp_path):
     b = _set_mode(bundle_dir, "ask_tool")
-    code, run_dir = run_bundle(b, tmp_path / "runs")
+    code, run_dir = _run(b, tmp_path / "runs")
     assert code == EXIT_STALL
     assert json.loads((run_dir / "stall.json").read_text())["source"] == "ask_tool"
 
 
 def test_manifest_exists_before_the_brain_starts(bundle_dir, tmp_path):
     b = _set_mode(bundle_dir, "stall_file")
-    _, run_dir = run_bundle(b, tmp_path / "runs")
+    _, run_dir = _run(b, tmp_path / "runs")
     texts = [e["snippet"] for e in _events(run_dir) if e["kind"] == "text"]
     assert "manifest:running" in texts
     m = _manifest(run_dir)
@@ -221,7 +242,7 @@ def test_manifest_exists_before_the_brain_starts(bundle_dir, tmp_path):
 
 def test_walltime_kills_and_reports_cap(bundle_dir, tmp_path):
     b = _set_mode(bundle_dir, "sleep", walltime="2s")
-    code, run_dir = run_bundle(b, tmp_path / "runs")
+    code, run_dir = _run(b, tmp_path / "runs")
     assert code == EXIT_CAP
     m = _manifest(run_dir)
     assert m["reason"] == "walltime" and m["stopped_by"] == "walltime"
@@ -230,28 +251,28 @@ def test_walltime_kills_and_reports_cap(bundle_dir, tmp_path):
 
 def test_token_cap_stops_the_brain(bundle_dir, tmp_path):
     b = _set_mode(bundle_dir, "tokens", tokens=2500)
-    code, run_dir = run_bundle(b, tmp_path / "runs")
+    code, run_dir = _run(b, tmp_path / "runs")
     assert code == EXIT_CAP
     assert _manifest(run_dir)["reason"] == "tokens"
 
 
 def test_brain_reported_turn_cap_is_a_cap(bundle_dir, tmp_path):
     b = _set_mode(bundle_dir, "max_turns")
-    code, run_dir = run_bundle(b, tmp_path / "runs")
+    code, run_dir = _run(b, tmp_path / "runs")
     assert code == EXIT_CAP
     assert _manifest(run_dir)["reason"] == "max_turns"
 
 
 def test_brain_crash_without_result(bundle_dir, tmp_path):
     b = _set_mode(bundle_dir, "crash")
-    code, run_dir = run_bundle(b, tmp_path / "runs")
+    code, run_dir = _run(b, tmp_path / "runs")
     assert code == EXIT_BRAIN
     assert _manifest(run_dir)["brain_returncode"] == 7
 
 
 def test_launcher_returns_when_the_brain_exits_even_if_a_child_holds_stdout(bundle_dir, tmp_path):
     b = _set_mode(bundle_dir, "orphan", walltime="25s")
-    code, run_dir = run_bundle(b, tmp_path / "runs")
+    code, run_dir = _run(b, tmp_path / "runs")
     m = _manifest(run_dir)
     assert m["elapsed_s"] < 10, "waited for a grandchild's EOF instead of the brain's exit"
     assert code == EXIT_INCOMPLETE and m["stopped_by"] is None
@@ -259,7 +280,7 @@ def test_launcher_returns_when_the_brain_exits_even_if_a_child_holds_stdout(bund
 
 def test_clean_end_without_package_is_incomplete(bundle_dir, tmp_path):
     b = _set_mode(bundle_dir, "clean")
-    code, run_dir = run_bundle(b, tmp_path / "runs")
+    code, run_dir = _run(b, tmp_path / "runs")
     assert code == EXIT_INCOMPLETE
     assert (run_dir / "gate_final.txt").read_text()  # the gate's report is kept
 
@@ -267,7 +288,7 @@ def test_clean_end_without_package_is_incomplete(bundle_dir, tmp_path):
 def test_complete_when_package_gate_passes(bundle_dir, tmp_path, monkeypatch):
     monkeypatch.setattr(run_mod, "is_complete", lambda d, n: (True, "stubbed PASS"))
     b = _set_mode(bundle_dir, "clean")
-    code, run_dir = run_bundle(b, tmp_path / "runs")
+    code, run_dir = _run(b, tmp_path / "runs")
     assert code == EXIT_COMPLETE
     m = _manifest(run_dir)
     assert m["status"] == "complete" and m["cost_usd"] == 0.5 and m["num_turns"] == 3
@@ -276,12 +297,201 @@ def test_complete_when_package_gate_passes(bundle_dir, tmp_path, monkeypatch):
 
 def test_run_folder_is_a_copy_not_the_bundle(bundle_dir, tmp_path):
     b = _set_mode(bundle_dir, "stall_file")
-    _, run_dir = run_bundle(b, tmp_path / "runs")
+    _, run_dir = _run(b, tmp_path / "runs")
     assert (run_dir / "tiny" / "STALL.md").is_file()
     assert not (bundle_dir / "tiny" / "STALL.md").exists()
 
 
+def test_codex_shaped_brain_runs_through_the_same_launcher(bundle_dir, tmp_path):
+    job = json.loads((bundle_dir / "job.json").read_text())
+    job["brain"]["argv"][-1] = "codex"
+    job["brain"]["stream"] = "codex"
+    (bundle_dir / "job.json").write_text(json.dumps(job))
+    b = load_bundle(bundle_dir)
+    code, run_dir = _run(b, tmp_path / "runs")
+    assert code == EXIT_STALL
+    m = _manifest(run_dir)
+    assert m["session_id"] == "th-1" and m["tokens"]["total"] == 320
+    evs = _events(run_dir)  # the Claude-shaped preamble lines are ignored by the codex parser
+    assert [e["kind"] for e in evs] == ["init", "gate", "tool_result", "text", "usage", "result"]
+    assert evs[1]["op"] == "build" and evs[1]["name"] == "shell"
+    row = row_for(run_dir)
+    assert row["gate_calls"] == 1 and row["t_build"] is not None
+
+
+# -- brains ------------------------------------------------------------------
+
+
+@pytest.fixture
+def plugin_dir(tmp_path):
+    """A stand-in plugin: the manifest and the conductor skill, nothing else
+    (the suite must not read the real plugin/)."""
+    p = tmp_path / "plugin"
+    (p / ".claude-plugin").mkdir(parents=True)
+    (p / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": "auto-mdp-solver", "version": "9.9.9"}))
+    for name in ("mdp-solver", "mdp-build"):
+        (p / "skills" / name).mkdir(parents=True)
+        (p / "skills" / name / "SKILL.md").write_text(f"# {name}\n")
+    return p
+
+
+def _with_brain(bundle_dir, **brain):
+    job = json.loads((bundle_dir / "job.json").read_text())
+    job["brain"] = brain
+    (bundle_dir / "job.json").write_text(json.dumps(job))
+    return load_bundle(bundle_dir)
+
+
+def test_claude_brain_argv_and_skill(bundle_dir, plugin_dir):
+    b = _with_brain(bundle_dir, host="claude", plugin_dir=str(plugin_dir), model="m-1",
+                    extra_args=["--settings", "x.json"])
+    b.caps.max_turns, b.caps.budget_usd = 50, 3.5
+    brain = make_brain(b)
+    assert isinstance(brain, ClaudePrintBrain)
+    assert brain.skill_name() == "auto-mdp-solver:mdp-solver" and brain.plugin_version() == "9.9.9"
+    launch = brain.launch("PROMPT", bundle_dir, {"HOME": "/h"})
+    a = launch.argv
+    assert a[:3] == ["claude", "-p", "PROMPT"]
+    assert a[a.index("--plugin-dir") + 1] == str(plugin_dir)
+    assert a[a.index("--permission-mode") + 1] == "bypassPermissions"
+    assert "--output-format" in a and "stream-json" in a and "--verbose" in a
+    assert a[a.index("--max-turns") + 1] == "50" and a[a.index("--max-budget-usd") + 1] == "3.5"
+    assert a[a.index("--model") + 1] == "m-1" and a[-2:] == ["--settings", "x.json"]
+    assert launch.env["HOME"] == "/h"
+
+
+def test_claude_brain_needs_a_plugin_dir(bundle_dir, monkeypatch):
+    monkeypatch.delenv("MDP_AGENT_PLUGIN_DIR", raising=False)
+    b = _with_brain(bundle_dir, host="claude")
+    with pytest.raises(BundleError, match="plugin_dir"):
+        make_brain(b)
+
+
+def test_codex_brain_links_skills_and_composes_argv(bundle_dir, plugin_dir, tmp_path):
+    b = _with_brain(bundle_dir, host="codex", plugin_dir=str(plugin_dir), model="gpt-x",
+                    extra_args=["-c", "model_provider=deepseek"])
+    brain = make_brain(b)
+    assert isinstance(brain, CodexBrain)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    brain.prepare(run_dir)
+    links = sorted(p.name for p in (run_dir / ".agents" / "skills").iterdir())
+    assert links == ["mdp-build", "mdp-solver"]
+    assert (run_dir / ".agents" / "skills" / "mdp-solver" / "SKILL.md").is_file()
+    brain.prepare(run_dir)  # idempotent
+    a = brain.launch("PROMPT", run_dir, {}).argv
+    assert a[:3] == ["codex", "exec", "--json"]
+    assert "--dangerously-bypass-approvals-and-sandbox" in a and "--skip-git-repo-check" in a
+    assert a[a.index("-C") + 1] == str(run_dir) and a[a.index("-m") + 1] == "gpt-x"
+    assert a[-3:] == ["-c", "model_provider=deepseek", "PROMPT"]
+    assert not brain.enforces_turns and not brain.enforces_budget
+
+
+def test_unknown_brain_or_stream_is_refused(bundle_dir):
+    with pytest.raises(BundleError, match="brain.host"):
+        make_brain(_with_brain(bundle_dir, host="gemini"))
+    with pytest.raises(BundleError, match="brain.stream"):
+        make_brain(_with_brain(bundle_dir, host="command", argv=["x"], stream="weird"))
+
+
+# -- preflight ---------------------------------------------------------------
+
+
+def test_preflight_probe_shape_and_bad_interpreter(tmp_path):
+    env = run_mod.probe_interpreter(sys.executable, need_domain=False)
+    assert env["ok"] is True and env["missing"] == [] and env["harness_version"]
+    bad = run_mod.probe_interpreter(str(tmp_path / "nope"))
+    assert "error" in bad
+
+
+def test_preflight_refuses_version_mismatch_and_missing_binary(bundle_dir, plugin_dir, monkeypatch):
+    b = _with_brain(bundle_dir, host="claude", plugin_dir=str(plugin_dir))  # plugin 9.9.9
+    brain = make_brain(b)
+    monkeypatch.setattr(run_mod, "probe_interpreter", lambda py, need_domain=True: {
+        "python": "3.12.0", "ok": True, "missing": [], "harness_version": "0.0.1"})
+    monkeypatch.setattr("mdp_agent.brains.shutil.which", lambda name: None)
+    problems = run_mod.preflight(b, brain, sys.executable)
+    assert any("not on PATH" in p for p in problems)
+    assert any("harness 0.0.1" in p and "plugin 9.9.9" in p for p in problems)
+    with pytest.raises(BundleError, match="preflight"):
+        run_bundle(b, bundle_dir / "runs", brain=brain)
+
+
+def test_preflight_passes_when_everything_matches(bundle_dir, plugin_dir, monkeypatch):
+    b = _with_brain(bundle_dir, host="claude", plugin_dir=str(plugin_dir))
+    brain = make_brain(b)
+    monkeypatch.setattr(run_mod, "probe_interpreter", lambda py, need_domain=True: {
+        "python": "3.12.0", "ok": True, "missing": [], "harness_version": "9.9.9"})
+    monkeypatch.setattr("mdp_agent.brains.shutil.which", lambda name: "/usr/bin/claude")
+    assert run_mod.preflight(b, brain, sys.executable) == []
+
+
+def test_missing_domain_extra_is_named(bundle_dir, plugin_dir, monkeypatch):
+    b = _with_brain(bundle_dir, host="claude", plugin_dir=str(plugin_dir))
+    brain = make_brain(b)
+    monkeypatch.setattr(run_mod, "probe_interpreter", lambda py, need_domain=True: {
+        "python": "3.12.0", "ok": True, "missing": ["torch", "stable_baselines3"], "harness_version": "9.9.9"})
+    monkeypatch.setattr("mdp_agent.brains.shutil.which", lambda name: "/usr/bin/claude")
+    (problem,) = run_mod.preflight(b, brain, sys.executable)
+    assert "torch" in problem and "the brain must not" in problem
+
+
+# -- progress + init check ---------------------------------------------------
+
+
+def test_progress_file_and_init_skill_warning(bundle_dir, tmp_path):
+    b = _set_mode(bundle_dir, "stall_file")
+    _, run_dir = _run(b, tmp_path / "runs")
+    prog = json.loads((run_dir / "progress.json").read_text())
+    assert prog["status"] == "stall" and prog["gates"][0]["op"] == "build"
+    assert prog["events"] > 0 and prog["tokens"] == 120
+    # the fake init lists no skills at all -> no claim either way
+    assert _manifest(run_dir)["warnings"] == []
+
+
+def test_init_without_the_conductor_skill_is_a_warning():
+    line = json.dumps({"type": "system", "subtype": "init", "session_id": "s", "model": "m",
+                       "skills": ["other:skill"], "permissionMode": "bypassPermissions",
+                       "plugins": [{"name": "auto-mdp-solver", "version": "0.12.0"}]})
+    (ev,) = events_from_claude_line(line, 0.1)
+    assert ev["skills"] == ["other:skill"] and ev["plugins"] == ["auto-mdp-solver@0.12.0"]
+    assert ev["permission_mode"] == "bypassPermissions"
+
+
 # -- events -----------------------------------------------------------------
+
+
+def test_codex_stream_normalization():
+    started = json.dumps({"type": "item.started", "item": {"id": "i", "type": "command_execution",
+                          "command": "/bin/bash -lc 'python -m mdp_stage tiny --for solve'",
+                          "status": "in_progress"}})
+    (ev,) = events_from_codex_line(started, 2.0)
+    assert ev["kind"] == "gate" and ev["op"] == "solve" and ev["name"] == "shell"
+    done = json.dumps({"type": "item.completed", "item": {"id": "i", "type": "command_execution",
+                       "command": "x", "aggregated_output": "boom", "exit_code": 1, "status": "failed"}})
+    (ev,) = events_from_codex_line(done, 2.5)
+    assert ev["kind"] == "tool_result" and ev["is_error"] is True
+    turn = json.dumps({"type": "turn.completed", "usage": {"input_tokens": 50, "cached_input_tokens": 20,
+                       "cache_write_input_tokens": 5, "output_tokens": 7}})
+    evs = events_from_codex_line(turn, 3.0)
+    assert [e["kind"] for e in evs] == ["usage", "result"]
+    assert total_tokens(evs) == {"input": 30, "output": 7, "cache_read": 20, "cache_create": 5, "total": 62}
+    failed = json.dumps({"type": "turn.failed", "error": {"message": "quota"}})
+    (ev,) = events_from_codex_line(failed, 4.0)
+    assert ev["kind"] == "result" and ev["is_error"] and "quota" in ev["text"]
+    err = json.dumps({"type": "item.completed", "item": {"id": "e", "type": "error", "message": "cfg"}})
+    (ev,) = events_from_codex_line(err, 0.5)
+    assert ev["kind"] == "note" and ev["note"] == "host_error"
+
+
+def test_claude_result_records_denials():
+    line = json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 2,
+                       "total_cost_usd": 0.1, "duration_ms": 5, "session_id": "s", "result": "ok",
+                       "usage": {}, "terminal_reason": "completed",
+                       "permission_denials": [{"tool_name": "Bash", "tool_input": {"command": "rm"}}]})
+    evs = events_from_claude_line(line, 1.0)
+    assert [e["kind"] for e in evs] == ["result", "note"]
+    assert evs[0]["permission_denials"] == 1 and "rm" in evs[1]["detail"]
 
 
 def test_gate_detection_from_shell_command():
@@ -307,7 +517,7 @@ def test_stream_line_normalization():
 
 def test_report_row_and_tsv(bundle_dir, tmp_path):
     b = _set_mode(bundle_dir, "stall_file")
-    _, run_dir = run_bundle(b, tmp_path / "runs", run_id="rep")
+    _, run_dir = _run(b, tmp_path / "runs", run_id="rep")
     row = row_for(run_dir)
     assert row["run_id"] == "rep" and row["status"] == "stall" and row["host"] == "command"
     assert row["gate_calls"] == 1 and row["t_build"] is not None and row["t_solve"] is None
@@ -326,7 +536,8 @@ def test_cli_check_and_bad_bundle(bundle_dir, tmp_path, capsys):
 
 def test_cli_run_writes_report(bundle_dir, tmp_path, capsys):
     _set_mode(bundle_dir, "stall_file")
-    code = cli_main(["run", str(bundle_dir), "--out", str(tmp_path / "runs"), "--run-id", "c1"])
+    code = cli_main(["run", str(bundle_dir), "--out", str(tmp_path / "runs"), "--run-id", "c1",
+                     "--skip-preflight"])
     assert code == EXIT_STALL
     assert (tmp_path / "runs" / "c1" / "report.tsv").is_file()
     assert cli_main(["report", str(tmp_path / "runs" / "c1")]) == 0

@@ -7,7 +7,7 @@ stamped on receipt — the streams carry none of their own.
 
 Event kinds (all carry ``t``, seconds since launch):
 
-    init         session_id, model
+    init         session_id, model, skills (the host's loaded skill names)
     text         assistant prose (snippet)
     tool_call    id, name, summary — plus ``command`` for shell calls
     gate         a tool_call that is ``python -m mdp_stage <dir> --for <op>``
@@ -15,6 +15,11 @@ Event kinds (all carry ``t``, seconds since launch):
     tool_result  tool_use_id, is_error, snippet
     usage        input, output, cache_read, cache_create (one API call)
     result       subtype, num_turns, cost_usd, duration_ms, is_error, text
+    note         anything else worth keeping (host warnings, denials)
+
+Two parsers: ``events_from_claude_line`` (Claude Code ``stream-json``) and
+``events_from_codex_line`` (``codex exec --json``). Both verified against
+captured streams on 2026-11-06 (Claude Code 2.1.319, codex-cli 0.159.0).
 """
 
 from __future__ import annotations
@@ -71,7 +76,13 @@ def events_from_claude_line(line: str, t: float) -> list[dict]:
     out: list[dict] = []
     if kind == "system" and d.get("subtype") == "init":
         out.append({"t": t, "kind": "init", "session_id": d.get("session_id"),
-                    "model": d.get("model")})
+                    "model": d.get("model"),
+                    "skills": [s for s in (d.get("skills") or []) if isinstance(s, str)],
+                    "permission_mode": d.get("permissionMode"),
+                    "plugins": [
+                        f"{p.get('name')}@{p.get('version')}"
+                        for p in (d.get("plugins") or []) if isinstance(p, dict)
+                    ]})
     elif kind == "assistant":
         msg = d.get("message") or {}
         for block in msg.get("content") or []:
@@ -118,13 +129,89 @@ def events_from_claude_line(line: str, t: float) -> list[dict]:
                     })
     elif kind == "result":
         usage = d.get("usage") or {}
+        denials = d.get("permission_denials") or []
         out.append({
             "t": t, "kind": "result", "subtype": d.get("subtype"),
             "num_turns": d.get("num_turns"), "cost_usd": d.get("total_cost_usd"),
             "duration_ms": d.get("duration_ms"), "is_error": bool(d.get("is_error")),
             "session_id": d.get("session_id"), "text": _snip(d.get("result"), 1000),
             "usage": usage if isinstance(usage, dict) else {},
+            "terminal_reason": d.get("terminal_reason"),
+            "permission_denials": len(denials) if isinstance(denials, list) else None,
         })
+        if denials:
+            out.append({"t": t, "kind": "note", "note": "permission_denials",
+                        "detail": _snip(json.dumps(denials), 1000)})
+    return out
+
+
+def events_from_codex_line(line: str, t: float) -> list[dict]:
+    """Normalize one line of ``codex exec --json``. Shapes seen 2026-11-06:
+    ``thread.started`` · ``turn.started`` · ``item.started/completed`` with
+    item types ``agent_message`` / ``command_execution`` (command,
+    aggregated_output, exit_code, status) / ``error`` · ``turn.completed``
+    with ``usage`` (input_tokens, cached_input_tokens,
+    cache_write_input_tokens, output_tokens, reasoning_output_tokens). A
+    failed turn is reported as ``turn.failed``. Codex has no ask tool: a
+    question is prose, so the stall file is the only stall signal."""
+    line = line.strip()
+    if not line:
+        return []
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return []
+    if not isinstance(d, dict):
+        return []
+    kind = d.get("type")
+    out: list[dict] = []
+    if kind == "thread.started":
+        out.append({"t": t, "kind": "init", "session_id": d.get("thread_id"),
+                    "model": None, "skills": [], "permission_mode": None, "plugins": []})
+    elif kind in ("item.started", "item.completed"):
+        item = d.get("item") or {}
+        itype = item.get("type")
+        if itype == "agent_message" and kind == "item.completed":
+            out.append({"t": t, "kind": "text", "snippet": _snip(item.get("text"))})
+        elif itype == "command_execution":
+            if kind == "item.started":
+                cmd = str(item.get("command") or "")
+                ev = {"t": t, "kind": "tool_call", "id": item.get("id"), "name": "shell",
+                      "summary": _snip(cmd), "command": cmd}
+                gate = gate_from_command(cmd)
+                if gate:
+                    ev["kind"] = "gate"
+                    ev["domain"], ev["op"] = gate
+                out.append(ev)
+            else:
+                code = item.get("exit_code")
+                out.append({"t": t, "kind": "tool_result", "tool_use_id": item.get("id"),
+                            "is_error": bool(code not in (0, None)),
+                            "snippet": _snip(item.get("aggregated_output"))})
+        elif itype == "error" and kind == "item.completed":
+            out.append({"t": t, "kind": "note", "note": "host_error",
+                        "detail": _snip(item.get("message"), 500)})
+    elif kind == "turn.completed":
+        u = d.get("usage") or {}
+        if isinstance(u, dict):
+            out.append({
+                "t": t, "kind": "usage",
+                "input": int(u.get("input_tokens") or 0) - int(u.get("cached_input_tokens") or 0),
+                "output": int(u.get("output_tokens") or 0),
+                "cache_read": int(u.get("cached_input_tokens") or 0),
+                "cache_create": int(u.get("cache_write_input_tokens") or 0),
+            })
+        out.append({"t": t, "kind": "result", "subtype": "success", "num_turns": None,
+                    "cost_usd": None, "duration_ms": None, "is_error": False,
+                    "session_id": None, "text": "", "usage": u if isinstance(u, dict) else {},
+                    "terminal_reason": "turn.completed", "permission_denials": None})
+    elif kind == "turn.failed":
+        err = d.get("error") or {}
+        out.append({"t": t, "kind": "result", "subtype": "error_turn_failed",
+                    "num_turns": None, "cost_usd": None, "duration_ms": None,
+                    "is_error": True, "session_id": None,
+                    "text": _snip(err.get("message") if isinstance(err, dict) else err, 1000),
+                    "usage": {}, "terminal_reason": "turn.failed", "permission_denials": None})
     return out
 
 

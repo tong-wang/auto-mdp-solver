@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shlex
 import sys
 from pathlib import Path
 
 from mdp_agent.bundle import BundleError, load_bundle
-from mdp_agent.run import EXIT_BUNDLE, STATUS_OF, compose_prompt, run_bundle
+from mdp_agent.run import EXIT_BUNDLE, STATUS_OF, compose_prompt, preflight, run_bundle
 
 
 def _load(path: str):
@@ -30,18 +31,21 @@ def cmd_check(args) -> int:
     except BundleError as exc:
         print(f"bundle: {exc}", file=sys.stderr)
         return EXIT_BUNDLE
-    skill = getattr(brain, "skill_name", lambda: "auto-mdp-solver:mdp-solver")()
+    skill = brain.skill_name()
     prompt = compose_prompt(bundle, skill)
     launch = brain.launch(prompt, Path("<run-dir>"), {})
     print(f"bundle OK: {bundle.name} (variant {bundle.variant}) at {bundle.root}")
     print(f"brain: {brain.describe()}")
     print(f"caps: {bundle.caps.as_dict()}")
+    python = args.python or os.environ.get("MDP_SOLVER_PYTHON") or sys.executable
+    problems = preflight(bundle, brain, python)
+    print(f"preflight ({python}): " + ("OK" if not problems else "; ".join(problems)))
     print("argv: " + " ".join(
         "<prompt>" if a == prompt else shlex.quote(a) for a in launch.argv
     ))
     if args.prompt:
         print("\n--- prompt ---\n" + prompt)
-    return 0
+    return 0 if not problems else EXIT_BUNDLE
 
 
 def cmd_run(args) -> int:
@@ -51,7 +55,7 @@ def cmd_run(args) -> int:
     try:
         code, run_dir = run_bundle(
             bundle, args.out, run_id=args.run_id, interpreter=args.python,
-            backend=args.backend,
+            backend=args.backend, skip_preflight=args.skip_preflight,
         )
     except BundleError as exc:
         print(f"bundle: {exc}", file=sys.stderr)
@@ -84,6 +88,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("check", help="validate a bundle and show the launch it would make")
     p.add_argument("bundle")
     p.add_argument("--prompt", action="store_true", help="also print the composed prompt")
+    p.add_argument("--python", default=None, help="interpreter to preflight (default as for run)")
     p.set_defaults(fn=cmd_check)
 
     p = sub.add_parser("run", help="one unattended run; exit code = outcome")
@@ -95,6 +100,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--backend", default="local")
     p.add_argument("--no-report", dest="report", action="store_false",
                    help="skip writing report.tsv into the run folder")
+    p.add_argument("--skip-preflight", action="store_true",
+                   help="launch without the interpreter/version/binary check")
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("report", help="one TSV row per run folder")

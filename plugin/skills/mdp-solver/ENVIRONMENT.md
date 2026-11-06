@@ -61,7 +61,12 @@ The human may instead lift the wall per project (Codex:
 every later command that needs the network — the `gh` calls in
 `mdp-contribute` and `mdp-propose`.
 
-**GATE — run verbatim; `ENV OK` is required before Phase B:**
+**GATE — run verbatim on the resolved interpreter (`$MDP_SOLVER_PYTHON` when
+set; `.venv/bin/python` below stands for whichever step 1–3 resolved);
+`ENV OK` is required before Phase B.** When `$MDP_SOLVER_PYTHON` is set and
+the probe prints `ENV OK`, the environment was provisioned for you — run
+nothing from the install block above and create no venv (an unattended
+launch provisions it and pins the harness to this plugin's version itself).
 
 ```bash
 .venv/bin/python - <<'EOF'

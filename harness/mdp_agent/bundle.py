@@ -90,6 +90,7 @@ class BrainSpec:
     argv: list[str] = field(default_factory=list)
     extra_args: list[str] = field(default_factory=list)
     env: dict[str, str] = field(default_factory=dict)
+    stream: str = "claude"  # which stream shape a ``command`` brain emits
 
 
 @dataclass
@@ -174,6 +175,9 @@ def _brain(raw: dict) -> BrainSpec:
         isinstance(k, str) and isinstance(v, str) for k, v in env.items()
     ):
         raise BundleError("brain.env must map strings to strings")
+    stream = raw.get("stream", "claude")
+    if not isinstance(stream, str) or not stream:
+        raise BundleError("brain.stream must be a non-empty string")
     return BrainSpec(
         host=host,
         model=raw.get("model"),
@@ -181,6 +185,7 @@ def _brain(raw: dict) -> BrainSpec:
         argv=list(raw.get("argv", [])),
         extra_args=list(raw.get("extra_args", [])),
         env=dict(env),
+        stream=stream,
     )
 
 

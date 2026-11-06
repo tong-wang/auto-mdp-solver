@@ -7,22 +7,31 @@ launcher enforces walltime and the token cap from outside on every brain,
 so runs under different brains are bounded the same way.
 
 ``claude``  — Claude Code in print mode, the plugin loaded by directory.
-``command`` — any argv that emits the Claude stream shape on stdout; the
+``codex``   — Codex CLI in exec mode, the plugin's skills linked into the
+              run folder's ``.agents/skills/`` (discovered under a fresh
+              ``CODEX_HOME``; verified codex-cli 0.159.0, 2026-11-06).
+``command`` — any argv that emits one of the two stream shapes on stdout
+              (``brain.stream``: ``claude`` default, or ``codex``); the
               prompt arrives in ``$MDP_AGENT_PROMPT``. The test double, and
               the hook for a host whose stream is translated by a wrapper.
+
+Every brain can say what it needs on the host (``preflight``) so a run
+fails before the manifest claims it started.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
 from mdp_agent.bundle import Bundle, BundleError
-from mdp_agent.events import events_from_claude_line
+from mdp_agent.events import events_from_claude_line, events_from_codex_line
 
 CONDUCTOR_SKILL = "auto-mdp-solver:mdp-solver"
+PARSERS = {"claude": events_from_claude_line, "codex": events_from_codex_line}
 
 
 @dataclass
@@ -43,6 +52,16 @@ class Brain:
     def plugin_version(self) -> str | None:
         return None
 
+    def skill_name(self) -> str:
+        return CONDUCTOR_SKILL
+
+    def preflight(self) -> list[str]:
+        """Problems that would make the launch meaningless; empty = go."""
+        return []
+
+    def prepare(self, run_dir: Path) -> None:
+        """Host-specific setup inside the run folder, before launch."""
+
     def launch(self, prompt: str, run_dir: Path, base_env: dict[str, str]) -> Launch:
         raise NotImplementedError
 
@@ -51,6 +70,26 @@ class Brain:
 
     def describe(self) -> dict:
         return {"host": self.host, "model": self.bundle.brain.model}
+
+
+def _plugin_dir(bundle: Bundle) -> tuple[Path, dict]:
+    raw = bundle.brain.plugin_dir or os.environ.get("MDP_AGENT_PLUGIN_DIR")
+    if not raw:
+        raise BundleError(
+            f"brain.plugin_dir is required for the {bundle.brain.host} brain (or set "
+            "MDP_AGENT_PLUGIN_DIR): the directory holding .claude-plugin/plugin.json"
+        )
+    plugin_dir = Path(raw).expanduser().resolve()
+    manifest = plugin_dir / ".claude-plugin" / "plugin.json"
+    if not manifest.is_file():
+        raise BundleError(f"{plugin_dir} holds no .claude-plugin/plugin.json")
+    if not (plugin_dir / "skills" / "mdp-solver" / "SKILL.md").is_file():
+        raise BundleError(f"{plugin_dir}/skills/mdp-solver/SKILL.md is missing")
+    return plugin_dir, json.loads(manifest.read_text())
+
+
+def _binary(name: str) -> list[str]:
+    return [] if shutil.which(name) else [f"`{name}` is not on PATH"]
 
 
 class ClaudePrintBrain(Brain):
@@ -64,23 +103,16 @@ class ClaudePrintBrain(Brain):
 
     def __init__(self, bundle: Bundle):
         super().__init__(bundle)
-        raw = bundle.brain.plugin_dir or os.environ.get("MDP_AGENT_PLUGIN_DIR")
-        if not raw:
-            raise BundleError(
-                "brain.plugin_dir is required for the claude brain (or set "
-                "MDP_AGENT_PLUGIN_DIR): the directory holding .claude-plugin/plugin.json"
-            )
-        self.plugin_dir = Path(raw).expanduser().resolve()
-        manifest = self.plugin_dir / ".claude-plugin" / "plugin.json"
-        if not manifest.is_file():
-            raise BundleError(f"{self.plugin_dir} holds no .claude-plugin/plugin.json")
-        self._manifest = json.loads(manifest.read_text())
+        self.plugin_dir, self._manifest = _plugin_dir(bundle)
 
     def plugin_version(self) -> str | None:
         return self._manifest.get("version")
 
     def skill_name(self) -> str:
         return f"{self._manifest.get('name', 'auto-mdp-solver')}:mdp-solver"
+
+    def preflight(self) -> list[str]:
+        return _binary("claude")
 
     def launch(self, prompt: str, run_dir: Path, base_env: dict[str, str]) -> Launch:
         caps = self.bundle.caps
@@ -120,6 +152,13 @@ class CommandBrain(Brain):
         if not bundle.brain.argv:
             raise BundleError("brain.argv is required for the command brain")
 
+        try:
+            self._parser = PARSERS[bundle.brain.stream]
+        except KeyError:
+            raise BundleError(
+                f"unknown brain.stream {bundle.brain.stream!r}; known: {', '.join(sorted(PARSERS))}"
+            ) from None
+
     def launch(self, prompt: str, run_dir: Path, base_env: dict[str, str]) -> Launch:
         env = dict(base_env)
         env.update(self.bundle.brain.env)
@@ -127,13 +166,77 @@ class CommandBrain(Brain):
         return Launch(argv=list(self.bundle.brain.argv) + list(self.bundle.brain.extra_args),
                       env=env, cwd=run_dir)
 
+    def parse(self, line: str, t: float) -> list[dict]:
+        return self._parser(line, t)
+
     def describe(self) -> dict:
         return {"host": self.host, "model": self.bundle.brain.model,
-                "argv": list(self.bundle.brain.argv)}
+                "argv": list(self.bundle.brain.argv), "stream": self.bundle.brain.stream}
+
+
+class CodexBrain(Brain):
+    """``codex exec --json`` on the run folder, approvals and sandbox bypassed
+    (the container is the sandbox, as for Claude). The plugin's skills are
+    linked into ``<run_dir>/.agents/skills/`` — Codex discovers them there
+    under a fresh ``CODEX_HOME`` and lists them under the plugin-qualified
+    name. Codex enforces no turn or budget cap of its own; walltime and
+    tokens are the launcher's on every brain. A custom model provider (an
+    OpenAI-compatible endpoint) is passed through ``brain.extra_args`` as
+    ``-c model_provider=<id>`` against the host's config — unverified route,
+    AGENT_PLAN §16.8."""
+
+    host = "codex"
+
+    def __init__(self, bundle: Bundle):
+        super().__init__(bundle)
+        self.plugin_dir, self._manifest = _plugin_dir(bundle)
+
+    def plugin_version(self) -> str | None:
+        return self._manifest.get("version")
+
+    def skill_name(self) -> str:
+        return f"{self._manifest.get('name', 'auto-mdp-solver')}:mdp-solver"
+
+    def preflight(self) -> list[str]:
+        return _binary("codex")
+
+    def prepare(self, run_dir: Path) -> None:
+        skills = run_dir / ".agents" / "skills"
+        skills.mkdir(parents=True, exist_ok=True)
+        for d in sorted((self.plugin_dir / "skills").iterdir()):
+            if (d / "SKILL.md").is_file():
+                link = skills / d.name
+                if not link.exists():
+                    link.symlink_to(d, target_is_directory=True)
+
+    def launch(self, prompt: str, run_dir: Path, base_env: dict[str, str]) -> Launch:
+        argv = [
+            "codex", "exec", "--json", "--skip-git-repo-check",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "-C", str(run_dir),
+        ]
+        if self.bundle.brain.model:
+            argv += ["-m", self.bundle.brain.model]
+        argv += self.bundle.brain.extra_args
+        argv.append(prompt)
+        env = dict(base_env)
+        env.update(self.bundle.brain.env)
+        return Launch(argv=argv, env=env, cwd=run_dir)
+
+    def parse(self, line: str, t: float) -> list[dict]:
+        return events_from_codex_line(line, t)
+
+    def describe(self) -> dict:
+        return {
+            "host": self.host, "model": self.bundle.brain.model,
+            "plugin_dir": str(self.plugin_dir), "plugin_version": self.plugin_version(),
+            "skill": self.skill_name(),
+        }
 
 
 BRAINS: dict[str, type[Brain]] = {
     ClaudePrintBrain.host: ClaudePrintBrain,
+    CodexBrain.host: CodexBrain,
     CommandBrain.host: CommandBrain,
 }
 
