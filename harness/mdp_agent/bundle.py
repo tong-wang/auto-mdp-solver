@@ -57,7 +57,8 @@ class Caps:
     restated so the manifest carries it."""
 
     walltime_s: float
-    tokens: int | None = None
+    tokens: int | None = None            # fresh tokens: input + output + cache_create
+    cache_read_tokens: int | None = None  # context re-read per call, summed
     budget_usd: float | None = None
     max_turns: int | None = None
     compute_preapproved_s: float | None = None
@@ -68,6 +69,7 @@ class Caps:
         return {
             "walltime": format_duration(self.walltime_s),
             "tokens": self.tokens,
+            "cache_read_tokens": self.cache_read_tokens,
             "budget_usd": self.budget_usd,
             "max_turns": self.max_turns,
             "compute_preapproved": (
@@ -92,6 +94,7 @@ class BrainSpec:
     env: dict[str, str] = field(default_factory=dict)
     stream: str = "claude"  # which stream shape a ``command`` brain emits
     effort: str | None = None  # reasoning effort, as the host names it
+    rates: dict[str, float] | None = None  # USD per M tokens, for a cost estimate when the host reports none
 
 
 @dataclass
@@ -146,6 +149,7 @@ def _caps(raw: dict) -> Caps:
     return Caps(
         walltime_s=parse_duration(raw["walltime"]),
         tokens=_int_or_none(raw, "tokens", "caps"),
+        cache_read_tokens=_int_or_none(raw, "cache_read_tokens", "caps"),
         budget_usd=None if budget is None else float(budget),
         max_turns=_int_or_none(raw, "max_turns", "caps"),
         compute_preapproved_s=None if pre is None else parse_duration(pre),
@@ -185,6 +189,16 @@ def _brain(raw: dict) -> BrainSpec:
     model = raw.get("model")
     if model is not None and (not isinstance(model, str) or not model):
         raise BundleError("brain.model must be a non-empty string when set")
+    rates = raw.get("rates")
+    if rates is not None:
+        keys = {"input", "output", "cache_read", "cache_create"}
+        if (not isinstance(rates, dict) or set(rates) - keys
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
+                           for v in rates.values())):
+            raise BundleError(
+                "brain.rates must map input/output/cache_read/cache_create to USD per million tokens"
+            )
+        rates = {k: float(v) for k, v in rates.items()}
     return BrainSpec(
         host=host,
         model=raw.get("model"),
@@ -194,6 +208,7 @@ def _brain(raw: dict) -> BrainSpec:
         env=dict(env),
         stream=stream,
         effort=effort,
+        rates=rates,
     )
 
 

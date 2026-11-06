@@ -73,6 +73,15 @@ FAKE_BRAIN = textwrap.dedent('''
         for _ in range(5):
             assistant([{"type": "text", "text": "thinking"}],
                       usage={"input_tokens": 1000, "output_tokens": 10})
+        time.sleep(3)  # a brain over the cap is killed before it could report
+        result()
+    elif mode == "cache":
+        # Opus at high effort on the real run: ~190k cached tokens re-read per call
+        for _ in range(4):
+            assistant([{"type": "text", "text": "reading"}],
+                      usage={"input_tokens": 10, "output_tokens": 30,
+                             "cache_read_input_tokens": 190000, "cache_creation_input_tokens": 500})
+        time.sleep(3)
         result()
     elif mode == "max_turns":
         result(subtype="error_max_turns", is_error=True)
@@ -205,6 +214,9 @@ def test_prompt_names_skill_first_and_states_caps(bundle_dir):
     assert "tiny.runplan.draft.json" in prompt
     assert "STALL.md" in prompt
     assert "up to 5m" in prompt and "walltime: 20s" in prompt
+    b.caps.tokens, b.caps.cache_read_tokens = 1000, 2000
+    prompt = run_mod.compose_prompt(b, "auto-mdp-solver:mdp-solver")
+    assert "1,000 fresh" in prompt and "cache reads: 2,000" in prompt
     assert "at most 1 L2+ round" in prompt
 
 
@@ -249,11 +261,59 @@ def test_walltime_kills_and_reports_cap(bundle_dir, tmp_path):
     assert m["elapsed_s"] < 15
 
 
-def test_token_cap_stops_the_brain(bundle_dir, tmp_path):
+def test_token_cap_counts_fresh_tokens_not_cache_reads(bundle_dir, tmp_path):
+    # the "tokens" mode emits 5 calls of 1000 in / 10 out (fresh 5050) after
+    # the preamble's 120; none are cache reads
     b = _set_mode(bundle_dir, "tokens", tokens=2500)
     code, run_dir = _run(b, tmp_path / "runs")
     assert code == EXIT_CAP
-    assert _manifest(run_dir)["reason"] == "tokens"
+    m = _manifest(run_dir)
+    assert m["reason"] == "tokens" and m["cost_source"] == "none" and m["cost_usd"] is None
+    # the same brain under a cap of 10k fresh ends normally
+    b = _set_mode(bundle_dir, "tokens", tokens=10000)
+    code, run_dir = _run(b, tmp_path / "runs")
+    assert code == EXIT_INCOMPLETE and _manifest(run_dir)["tokens"]["fresh"] == 5170
+
+
+def test_cache_read_cap_is_separate(bundle_dir, tmp_path):
+    job = json.loads((bundle_dir / "job.json").read_text())
+    job["brain"]["argv"][-1] = "cache"
+    job["caps"]["cache_read_tokens"] = 500_000
+    job["caps"]["tokens"] = 10_000
+    (bundle_dir / "job.json").write_text(json.dumps(job))
+    code, run_dir = _run(load_bundle(bundle_dir), tmp_path / "runs")
+    assert code == EXIT_CAP
+    m = _manifest(run_dir)
+    assert m["reason"] == "cache_read_tokens" and m["tokens"]["fresh"] < 10_000
+    prog = json.loads((run_dir / "progress.json").read_text())
+    assert prog["tokens"]["cache_read_per_call"] > 100_000 and prog["last_call"]["cache_read"] == 190_000
+
+
+def test_cost_estimate_from_rates_when_the_host_reports_none(bundle_dir, tmp_path):
+    job = json.loads((bundle_dir / "job.json").read_text())
+    job["brain"]["argv"][-1] = "tokens"
+    job["brain"]["rates"] = {"input": 5, "output": 25, "cache_read": 0.5, "cache_create": 6.25}
+    job["caps"]["tokens"] = 2500
+    (bundle_dir / "job.json").write_text(json.dumps(job))
+    code, run_dir = _run(load_bundle(bundle_dir), tmp_path / "runs")
+    assert code == EXIT_CAP
+    m = _manifest(run_dir)
+    assert m["cost_source"] == "rates" and m["cost_usd"] is not None and m["cost_usd"] > 0
+    row = row_for(run_dir)
+    assert row["cost_source"] == "rates" and row["tokens_fresh"] == m["tokens"]["fresh"]
+    # a host-reported cost wins over the estimate
+    job["brain"]["argv"][-1] = "stall_file"
+    (bundle_dir / "job.json").write_text(json.dumps(job))
+    _, run_dir = _run(load_bundle(bundle_dir), tmp_path / "runs")
+    assert _manifest(run_dir)["cost_source"] == "host" and _manifest(run_dir)["cost_usd"] == 0.5
+
+
+def test_bad_rates_are_refused(bundle_dir):
+    job = json.loads((bundle_dir / "job.json").read_text())
+    job["brain"]["rates"] = {"input": 5, "bogus": 1}
+    (bundle_dir / "job.json").write_text(json.dumps(job))
+    with pytest.raises(BundleError, match="brain.rates"):
+        load_bundle(bundle_dir)
 
 
 def test_brain_reported_turn_cap_is_a_cap(bundle_dir, tmp_path):
@@ -292,7 +352,7 @@ def test_complete_when_package_gate_passes(bundle_dir, tmp_path, monkeypatch):
     assert code == EXIT_COMPLETE
     m = _manifest(run_dir)
     assert m["status"] == "complete" and m["cost_usd"] == 0.5 and m["num_turns"] == 3
-    assert m["tokens"]["total"] == 120
+    assert m["tokens"]["total"] == 120 and m["tokens"]["fresh"] == 120 and m["cost_source"] == "host"
 
 
 def test_run_folder_is_a_copy_not_the_bundle(bundle_dir, tmp_path):
@@ -509,7 +569,7 @@ def test_progress_file_and_init_skill_warning(bundle_dir, tmp_path):
     _, run_dir = _run(b, tmp_path / "runs")
     prog = json.loads((run_dir / "progress.json").read_text())
     assert prog["status"] == "stall" and prog["gates"][0]["op"] == "build"
-    assert prog["events"] > 0 and prog["tokens"] == 120
+    assert prog["events"] > 0 and prog["tokens"]["total"] == 120 and prog["tokens"]["calls"] == 1
     # the fake init lists no skills at all -> no claim either way
     assert _manifest(run_dir)["warnings"] == []
 
@@ -540,7 +600,8 @@ def test_codex_stream_normalization():
                        "cache_write_input_tokens": 5, "output_tokens": 7}})
     evs = events_from_codex_line(turn, 3.0)
     assert [e["kind"] for e in evs] == ["usage", "result"]
-    assert total_tokens(evs) == {"input": 30, "output": 7, "cache_read": 20, "cache_create": 5, "total": 62}
+    assert total_tokens(evs) == {"input": 30, "output": 7, "cache_read": 20, "cache_create": 5,
+                                 "calls": 1, "fresh": 42, "total": 62}
     failed = json.dumps({"type": "turn.failed", "error": {"message": "quota"}})
     (ev,) = events_from_codex_line(failed, 4.0)
     assert ev["kind"] == "result" and ev["is_error"] and "quota" in ev["text"]
@@ -573,7 +634,7 @@ def test_stream_line_normalization():
     evs = events_from_claude_line(line, 1.5)
     assert [e["kind"] for e in evs] == ["gate", "usage"]
     assert evs[0]["op"] == "build" and evs[0]["t"] == 1.5
-    assert total_tokens(evs)["total"] == 13
+    assert total_tokens(evs)["total"] == 13 and total_tokens(evs)["fresh"] == 6
     assert events_from_claude_line("not json", 0) == []
 
 

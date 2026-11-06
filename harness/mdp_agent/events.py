@@ -216,15 +216,36 @@ def events_from_codex_line(line: str, t: float) -> list[dict]:
 
 
 def total_tokens(events: list[dict]) -> dict:
-    """Sum of per-call usage — every token the model processed, which is
-    what a token cap means (and what metered billing counts)."""
-    tot = {"input": 0, "output": 0, "cache_read": 0, "cache_create": 0}
+    """Sum of per-call usage. ``fresh`` = input + output + cache_create —
+    the work the model did on new material, which is what ``caps.tokens``
+    bounds; ``cache_read`` is the context re-read on every call (a brain at
+    high effort re-reads ~190k cached tokens per call: the spec and the
+    exemplars) and is reported beside it, bounded by its own cap.
+    ``total`` is everything processed."""
+    tot = {"input": 0, "output": 0, "cache_read": 0, "cache_create": 0, "calls": 0}
     for ev in events:
         if ev.get("kind") == "usage":
-            for k in tot:
+            tot["calls"] += 1
+            for k in ("input", "output", "cache_read", "cache_create"):
                 tot[k] += int(ev.get(k) or 0)
-    tot["total"] = sum(tot.values())
+    tot["fresh"] = tot["input"] + tot["output"] + tot["cache_create"]
+    tot["total"] = tot["fresh"] + tot["cache_read"]
     return tot
+
+
+def estimate_cost_usd(tokens: dict, rates: dict | None) -> float | None:
+    """USD from ``rates`` (per million tokens: input, output, cache_read,
+    cache_create), for a run the host killed before reporting a cost. None
+    without rates — never a number from a remembered price list."""
+    if not rates:
+        return None
+    try:
+        return round(sum(
+            tokens.get(k, 0) * float(rates.get(k, 0)) for k in
+            ("input", "output", "cache_read", "cache_create")
+        ) / 1e6, 4)
+    except (TypeError, ValueError):
+        return None
 
 
 def shell_summary(command: str) -> str:

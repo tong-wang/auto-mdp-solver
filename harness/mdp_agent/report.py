@@ -19,8 +19,9 @@ COLUMNS = [
     "exit_code", "reason", "wall_s", "turns", "tool_calls", "shell_calls",
     "gate_calls", "failed_tool_calls",
     *[f"t_{op}" for op in OPS],
-    "tokens_in", "tokens_out", "tokens_cache_read", "tokens_cache_create",
-    "cost_usd", "runplan_target", "result_runs", "policy_file", "stall",
+    "tokens_fresh", "tokens_in", "tokens_out", "tokens_cache_read", "tokens_cache_create",
+    "model_calls", "cost_usd", "cost_source", "runplan_target", "result_runs",
+    "policy_file", "stall",
 ]
 
 
@@ -97,10 +98,14 @@ def row_for(run_dir: str | Path) -> dict:
         "shell_calls": sum(1 for e in calls if "command" in e),
         "gate_calls": len(gates), "failed_tool_calls": failed,
         **{f"t_{op}": (round(first_gate[op], 1) if op in first_gate else None) for op in OPS},
+        "tokens_fresh": tokens.get("fresh"),
         "tokens_in": tokens.get("input"), "tokens_out": tokens.get("output"),
         "tokens_cache_read": tokens.get("cache_read"),
         "tokens_cache_create": tokens.get("cache_create"),
-        "cost_usd": manifest.get("cost_usd"), "runplan_target": target,
+        "model_calls": tokens.get("calls"),
+        "cost_usd": manifest.get("cost_usd"),
+        "cost_source": manifest.get("cost_source") or ("host" if manifest.get("cost_usd") is not None else "none"),
+        "runplan_target": target,
         "result_runs": result_runs,
         "policy_file": (domain / f"{name}_policy.py").is_file(),
         "stall": stall,

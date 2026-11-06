@@ -29,7 +29,7 @@ from pathlib import Path
 from mdp_agent.backends import BACKENDS, ExecResult
 from mdp_agent.brains import Brain, make_brain
 from mdp_agent.bundle import STALL_FILE, Bundle, BundleError, format_duration
-from mdp_agent.events import total_tokens
+from mdp_agent.events import estimate_cost_usd, total_tokens
 
 EXIT_COMPLETE = 0
 EXIT_BUNDLE = 2
@@ -159,7 +159,11 @@ def compose_prompt(bundle: Bundle, skill: str) -> str:
             "launch without asking."
         )
     if caps.tokens:
-        lines.append(f"- tokens: {caps.tokens:,} processed in total.")
+        lines.append(f"- tokens: {caps.tokens:,} fresh (input + output + cache writes); "
+                     "cache reads are not counted against this.")
+    if caps.cache_read_tokens:
+        lines.append(f"- cache reads: {caps.cache_read_tokens:,} in total — every call "
+                     "re-reads the context, so long campaigns spend this.")
     if caps.budget_usd:
         lines.append(f"- spend: ${caps.budget_usd:g}.")
     if caps.max_turns:
@@ -272,7 +276,9 @@ def run_bundle(
         problems = preflight(bundle, brain, python)
         if problems:
             raise BundleError("preflight: " + "; ".join(problems))
-    run_id = run_id or f"{bundle.name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    # millisecond stamp: two launches in one second (a queue draining) must
+    # not collide, and an explicit --run-id that exists is still an error
+    run_id = run_id or f"{bundle.name}-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')[:-3]}"
     run_dir = Path(out_dir).resolve() / run_id
     if run_dir.exists():
         raise FileExistsError(f"run folder {run_dir} already exists")
@@ -302,9 +308,10 @@ def run_bundle(
 
     events: list[dict] = []
     tokens_cap = bundle.caps.tokens
+    cache_cap = bundle.caps.cache_read_tokens
     warnings: list[str] = list(brain.cautions())
     progress = {"status": "running", "t": 0.0, "events": 0, "gates": [],
-                "last": None, "tokens": 0, "warnings": warnings}
+                "last": None, "tokens": {}, "last_call": None, "warnings": warnings}
     last_written = [-1e9]
 
     def write_progress(t: float, force: bool = False) -> None:
@@ -312,7 +319,15 @@ def run_bundle(
         # else at most every 15 s
         if force or t - last_written[0] >= 15:
             progress["t"] = round(t, 1)
-            progress["tokens"] = total_tokens(events)["total"]
+            tok = total_tokens(events)
+            # the figure that predicts a cap: cache re-read per call, and
+            # how many more calls the caps allow at that rate
+            per_call = (tok["cache_read"] / tok["calls"]) if tok["calls"] else None
+            tok["cache_read_per_call"] = round(per_call) if per_call else None
+            tok["calls_left_at_this_rate"] = (
+                int((cache_cap - tok["cache_read"]) / per_call) if cache_cap and per_call else None
+            )
+            progress["tokens"] = tok
             _write_json(run_dir / PROGRESS, progress)
             last_written[0] = t
 
@@ -342,10 +357,16 @@ def run_bundle(
                     progress["last"] = ev.get("name")
                 elif ev["kind"] == "note":
                     warnings.append(f"{ev.get('note')}: {ev.get('detail')}")
+                elif ev["kind"] == "usage":
+                    progress["last_call"] = {k: ev.get(k) for k in
+                                             ("input", "output", "cache_read", "cache_create")}
             write_progress(t, force)
-            if tokens_cap and any(e["kind"] == "usage" for e in new):
-                if total_tokens(events)["total"] > tokens_cap:
+            if any(e["kind"] == "usage" for e in new):
+                tok = total_tokens(events)
+                if tokens_cap and tok["fresh"] > tokens_cap:
                     return "tokens"
+                if cache_cap and tok["cache_read"] > cache_cap:
+                    return "cache_read_tokens"
             return None
 
         exec_result = backend_cls().execute(
@@ -358,16 +379,24 @@ def run_bundle(
     inits = [e for e in events if e.get("kind") == "init"]
     progress["status"] = STATUS_OF[code]
     write_progress(exec_result.elapsed_s, force=True)
+    tokens = total_tokens(events)
+    host_cost = results[-1].get("cost_usd") if results else None
+    if host_cost is not None:
+        cost, cost_source = host_cost, "host"
+    else:
+        est = estimate_cost_usd(tokens, bundle.brain.rates)
+        cost, cost_source = est, ("rates" if est is not None else "none")
     manifest.update({
         "warnings": warnings,
+        "cost_source": cost_source,  # host | rates (brain.rates estimate) | none (killed, no rates)
         "ended": _now(), "status": STATUS_OF[code], "exit_code": code,
         "reason": reason, "elapsed_s": round(exec_result.elapsed_s, 1),
         "brain_returncode": exec_result.returncode,
         "stopped_by": exec_result.stopped_by,
         "session_id": (inits[0].get("session_id") if inits else None),
         "model_reported": (inits[0].get("model") if inits else None),
-        "tokens": total_tokens(events),
-        "cost_usd": (results[-1].get("cost_usd") if results else None),
+        "tokens": tokens,
+        "cost_usd": cost,
         "num_turns": (results[-1].get("num_turns") if results else None),
     })
     _write_json(run_dir / MANIFEST, manifest)
