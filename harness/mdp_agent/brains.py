@@ -8,8 +8,10 @@ so runs under different brains are bounded the same way.
 
 ``claude``  — Claude Code in print mode, the plugin loaded by directory.
 ``codex``   — Codex CLI in exec mode, the plugin's skills linked into the
-              run folder's ``.agents/skills/`` (discovered under a fresh
-              ``CODEX_HOME``; verified codex-cli 0.159.0, 2026-11-06).
+              run folder's ``.agents/skills/`` and the user's config ignored
+              so no installed copy of the plugin shadows them; a first line
+              ``$auto-mdp-solver:mdp-solver <name>`` loads the conductor
+              (both verified, codex-cli 0.159.0, 2026-11-06).
 ``command`` — any argv that emits one of the two stream shapes on stdout
               (``brain.stream``: ``claude`` default, or ``codex``); the
               prompt arrives in ``$MDP_AGENT_PROMPT``. The test double, and
@@ -54,6 +56,11 @@ class Brain:
 
     def skill_name(self) -> str:
         return CONDUCTOR_SKILL
+
+    def invocation(self, name: str) -> str:
+        """The prompt's first line: how this host is told to load the
+        conductor skill for domain ``name``."""
+        return f"/{self.skill_name()} {name}"
 
     def preflight(self) -> list[str]:
         """Problems that would make the launch meaningless; empty = go."""
@@ -240,11 +247,22 @@ class CodexBrain(Brain):
     def skill_name(self) -> str:
         return f"{self._manifest.get('name', 'auto-mdp-solver')}:mdp-solver"
 
+    def invocation(self, name: str) -> str:
+        return f"${self.skill_name()} {name}"
+
     def preflight(self) -> list[str]:
         return _binary("codex") + _model_stated(self.bundle, "GPT-5.6 at medium or higher")
 
     def cautions(self) -> list[str]:
-        return _exemplar_caution(self.bundle, self.plugin_dir)
+        out = _exemplar_caution(self.bundle, self.plugin_dir)
+        caps = self.bundle.caps
+        unenforced = [n for n, v in (("max_turns", caps.max_turns), ("budget_usd", caps.budget_usd)) if v]
+        if unenforced:
+            out.append("codex enforces no " + " or ".join(unenforced) + " of its own — only "
+                       "walltime, tokens and cache_read_tokens bind this run")
+        if self.bundle.brain.tools_denied:
+            out.append("codex has no per-tool deny flag: tools_denied is recorded, not enforced")
+        return out
 
     def prepare(self, run_dir: Path) -> None:
         skills = run_dir / ".agents" / "skills"
@@ -257,7 +275,7 @@ class CodexBrain(Brain):
 
     def launch(self, prompt: str, run_dir: Path, base_env: dict[str, str]) -> Launch:
         argv = [
-            "codex", "exec", "--json", "--skip-git-repo-check",
+            "codex", "exec", "--json", "--skip-git-repo-check", "--ignore-user-config",
             "--dangerously-bypass-approvals-and-sandbox",
             "-C", str(run_dir),
         ]

@@ -32,7 +32,7 @@ def cmd_check(args) -> int:
         print(f"bundle: {exc}", file=sys.stderr)
         return EXIT_BUNDLE
     skill = brain.skill_name()
-    prompt = compose_prompt(bundle, skill)
+    prompt = compose_prompt(bundle, skill, brain.invocation(bundle.name))
     launch = brain.launch(prompt, Path("<run-dir>"), {})
     print(f"bundle OK: {bundle.name} (variant {bundle.variant}) at {bundle.root}")
     print(f"brain: {brain.describe()}")

@@ -507,6 +507,14 @@ def test_codex_brain_links_skills_and_composes_argv(bundle_dir, plugin_dir, tmp_
     a = brain.launch("PROMPT", run_dir, {}).argv
     assert a[:3] == ["codex", "exec", "--json"]
     assert "--dangerously-bypass-approvals-and-sandbox" in a and "--skip-git-repo-check" in a
+    assert "--ignore-user-config" in a
+    assert brain.invocation("tiny") == "$auto-mdp-solver:mdp-solver tiny"
+    prompt = run_mod.compose_prompt(b, brain.skill_name(), brain.invocation("tiny"))
+    assert prompt.splitlines()[0] == "$auto-mdp-solver:mdp-solver tiny"
+    b.caps.budget_usd = 5.0
+    cautions = brain.cautions()
+    assert any("enforces no budget_usd" in c for c in cautions)
+    assert any("not enforced" in c for c in cautions)
     assert a[a.index("-C") + 1] == str(run_dir) and a[a.index("-m") + 1] == "gpt-x"
     assert a[-3:] == ["-c", "model_provider=deepseek", "PROMPT"]
     assert a[a.index("-m") + 2:a.index("-m") + 4] == ["-c", 'model_reasoning_effort="high"']

@@ -122,7 +122,7 @@ def preflight(bundle: Bundle, brain: Brain, python: str) -> list[str]:
     return problems
 
 
-def compose_prompt(bundle: Bundle, skill: str) -> str:
+def compose_prompt(bundle: Bundle, skill: str, invocation: str | None = None) -> str:
     """The brain's one instruction. The first line names the conductor
     skill (only the first skill on the line loads; the rest is its
     argument); the body states the unattended rules that replace the
@@ -132,7 +132,7 @@ def compose_prompt(bundle: Bundle, skill: str) -> str:
     caps = bundle.caps
     plan = json.loads(bundle.draft_runplan.read_text())
     lines = [
-        f"/{skill} {n}",
+        invocation or f"/{skill} {n}",
         "",
         f"Unattended run of the pipeline on `{n}/`. Phase A is done: the frozen, "
         f"signed-off IR is `{n}/{n}_schema.json` with `{n}.signoff.json` and "
@@ -299,7 +299,7 @@ def run_bundle(
     shutil.copytree(bundle.domain_dir, run_dir / bundle.name)
     brain.prepare(run_dir)
     skill = brain.skill_name()
-    prompt = compose_prompt(bundle, skill)
+    prompt = compose_prompt(bundle, skill, brain.invocation(bundle.name))
     (run_dir / "prompt.md").write_text(prompt + "\n")
 
     manifest = {
