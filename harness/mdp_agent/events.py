@@ -198,7 +198,10 @@ def events_from_codex_line(line: str, t: float) -> list[dict]:
         item = d.get("item") or {}
         itype = item.get("type")
         if itype == "agent_message" and kind == "item.completed":
-            out.append({"t": t, "kind": "text", "snippet": _snip(item.get("text"))})
+            # the full text rides along: Codex's result event carries no
+            # text, so the brain's last message is its final report
+            out.append({"t": t, "kind": "text", "snippet": _snip(item.get("text")),
+                        "text": str(item.get("text") or "")})
         elif itype == "command_execution":
             if kind == "item.started":
                 cmd = str(item.get("command") or "")

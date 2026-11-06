@@ -122,6 +122,13 @@ FAKE_BRAIN = textwrap.dedent('''
         emit({"type": "thread.started", "thread_id": "th-2"})
         for _ in range(2):
             emit({"type": "item.completed", "item": {"id": "e", "type": "error", "message": "cfg warning"}})
+            emit({"type": "item.completed", "item": {"id": "e", "type": "error", "message":
+                  "Codex is ignoring 2 unrecognized configuration settings. Check for typos.\\n"
+                  "  requirements (enterprise-managed requirements Baseline (8e)): `approval` is ignored.\\n"
+                  "  requirements (enterprise-managed requirements Baseline (8e)): `sandbox` is ignored."}})
+        emit({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "working…"}})
+        emit({"type": "item.completed", "item": {"id": "m2", "type": "agent_message",
+              "text": "Final report: " + "x" * 300}})
         emit({"type": "turn.completed", "usage": {"input_tokens": 1, "cached_input_tokens": 0,
               "cache_write_input_tokens": 0, "output_tokens": 1, "reasoning_output_tokens": 0}})
     elif mode == "codex":
@@ -675,8 +682,17 @@ def test_identical_host_notes_are_recorded_once(bundle_dir, tmp_path):
     job["brain"]["stream"] = "codex"
     (bundle_dir / "job.json").write_text(json.dumps(job))
     _, run_dir = _run(load_bundle(bundle_dir), tmp_path / "runs")
-    notes = [w for w in _manifest(run_dir)["warnings"] if w.startswith("host_error")]
+    m = _manifest(run_dir)
+    notes = [w for w in m["warnings"] if w.startswith("host_error")]
     assert notes == ["host_error: cfg warning"]
+    assert len([w for w in m["warnings"] if w.startswith("config_ignored")]) == 1
+    # the structured pairs reach the manifest (first Codex container run: they did not)
+    assert m["config_ignored"] == [
+        {"source": "requirements (enterprise-managed requirements Baseline (8e))", "key": "approval"},
+        {"source": "requirements (enterprise-managed requirements Baseline (8e))", "key": "sandbox"},
+    ]
+    # Codex's result carries no text: the last agent message is the final report, in full
+    assert m["final_message"] == "Final report: " + "x" * 300
 
 
 def test_exemplar_bundle_is_a_recorded_caution(bundle_dir, plugin_dir, tmp_path, monkeypatch):

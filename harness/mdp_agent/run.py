@@ -426,6 +426,16 @@ def run_bundle(
     else:
         est = estimate_cost_usd(tokens, bundle.brain.rates)
         cost, cost_source = est, ("rates" if est is not None else "none")
+    config_ignored: list[dict] = []
+    for e in events:
+        for pair in e.get("ignored") or []:
+            if pair not in config_ignored:
+                config_ignored.append(pair)
+    final_message = str(results[-1].get("text") or "") if results else ""
+    if not final_message:
+        # Codex: the result event has no text; the last agent message is the report
+        texts = [e for e in events if e.get("kind") == "text"]
+        final_message = (texts[-1].get("text") or texts[-1].get("snippet") or "") if texts else ""
     model_reported = reported.get("model_reported") or (inits[0].get("model") if inits else None)
     effort_reported = reported.get("effort_reported")
     if model_reported and reported.get("model_reported") and bundle.brain.model \
@@ -436,6 +446,8 @@ def run_bundle(
     manifest.update({
         "warnings": warnings,
         "effort_reported": effort_reported,  # from the host's own record (codex rollout); None = unknown
+        "config_ignored": config_ignored,    # (source, key) pairs the host said it dropped
+        "final_message": final_message,      # the brain's final report (result text, else its last message)
         "host_settings": {k: v for k, v in reported.items() if k not in ("model_reported", "effort_reported")} or None,
         "cost_source": cost_source,  # host | rates (brain.rates estimate) | none (killed, no rates)
         "ended": _now(), "status": STATUS_OF[code], "exit_code": code,
