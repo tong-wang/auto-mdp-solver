@@ -344,7 +344,7 @@ def _with_brain(bundle_dir, **brain):
 
 def test_claude_brain_argv_and_skill(bundle_dir, plugin_dir):
     b = _with_brain(bundle_dir, host="claude", plugin_dir=str(plugin_dir), model="m-1",
-                    extra_args=["--settings", "x.json"])
+                    effort="high", extra_args=["--settings", "x.json"])
     b.caps.max_turns, b.caps.budget_usd = 50, 3.5
     brain = make_brain(b)
     assert isinstance(brain, ClaudePrintBrain)
@@ -357,7 +357,9 @@ def test_claude_brain_argv_and_skill(bundle_dir, plugin_dir):
     assert "--output-format" in a and "stream-json" in a and "--verbose" in a
     assert a[a.index("--max-turns") + 1] == "50" and a[a.index("--max-budget-usd") + 1] == "3.5"
     assert a[a.index("--model") + 1] == "m-1" and a[-2:] == ["--settings", "x.json"]
+    assert a[a.index("--effort") + 1] == "high"
     assert launch.env["HOME"] == "/h"
+    assert brain.describe()["effort"] == "high"
 
 
 def test_claude_brain_needs_a_plugin_dir(bundle_dir, monkeypatch):
@@ -369,7 +371,7 @@ def test_claude_brain_needs_a_plugin_dir(bundle_dir, monkeypatch):
 
 def test_codex_brain_links_skills_and_composes_argv(bundle_dir, plugin_dir, tmp_path):
     b = _with_brain(bundle_dir, host="codex", plugin_dir=str(plugin_dir), model="gpt-x",
-                    extra_args=["-c", "model_provider=deepseek"])
+                    effort="high", extra_args=["-c", "model_provider=deepseek"])
     brain = make_brain(b)
     assert isinstance(brain, CodexBrain)
     run_dir = tmp_path / "run"
@@ -384,6 +386,7 @@ def test_codex_brain_links_skills_and_composes_argv(bundle_dir, plugin_dir, tmp_
     assert "--dangerously-bypass-approvals-and-sandbox" in a and "--skip-git-repo-check" in a
     assert a[a.index("-C") + 1] == str(run_dir) and a[a.index("-m") + 1] == "gpt-x"
     assert a[-3:] == ["-c", "model_provider=deepseek", "PROMPT"]
+    assert a[a.index("-m") + 2:a.index("-m") + 4] == ["-c", 'model_reasoning_effort="high"']
     assert not brain.enforces_turns and not brain.enforces_budget
 
 
@@ -418,7 +421,7 @@ def test_preflight_refuses_version_mismatch_and_missing_binary(bundle_dir, plugi
 
 
 def test_preflight_passes_when_everything_matches(bundle_dir, plugin_dir, monkeypatch):
-    b = _with_brain(bundle_dir, host="claude", plugin_dir=str(plugin_dir))
+    b = _with_brain(bundle_dir, host="claude", plugin_dir=str(plugin_dir), model="opus", effort="high")
     brain = make_brain(b)
     monkeypatch.setattr(run_mod, "probe_interpreter", lambda py, need_domain=True: {
         "python": "3.12.0", "ok": True, "missing": [], "harness_version": "9.9.9"})
@@ -426,8 +429,34 @@ def test_preflight_passes_when_everything_matches(bundle_dir, plugin_dir, monkey
     assert run_mod.preflight(b, brain, sys.executable) == []
 
 
-def test_missing_domain_extra_is_named(bundle_dir, plugin_dir, monkeypatch):
+def test_unset_model_or_effort_fails_preflight(bundle_dir, plugin_dir, monkeypatch):
+    """The first real run (vanda, 2026-11-06) defaulted to Sonnet with the
+    model unset — below the plugin's floor — and the host records no effort."""
+    monkeypatch.setattr(run_mod, "probe_interpreter", lambda py, need_domain=True: {
+        "python": "3.12.0", "ok": True, "missing": [], "harness_version": "9.9.9"})
+    monkeypatch.setattr("mdp_agent.brains.shutil.which", lambda name: "/usr/bin/x")
     b = _with_brain(bundle_dir, host="claude", plugin_dir=str(plugin_dir))
+    problems = run_mod.preflight(b, make_brain(b), sys.executable)
+    assert any("brain.model is unset" in p and "Opus 5" in p for p in problems)
+    assert any("brain.effort is unset" in p for p in problems)
+    b = _with_brain(bundle_dir, host="codex", plugin_dir=str(plugin_dir), model="gpt-5.6")
+    (problem,) = run_mod.preflight(b, make_brain(b), sys.executable)
+    assert "brain.effort" in problem
+
+
+def test_manifest_states_model_and_effort_as_passed(bundle_dir, tmp_path):
+    job = json.loads((bundle_dir / "job.json").read_text())
+    job["brain"]["argv"][-1] = "stall_file"
+    job["brain"]["model"], job["brain"]["effort"] = "fake-model", "max"
+    (bundle_dir / "job.json").write_text(json.dumps(job))
+    _, run_dir = _run(load_bundle(bundle_dir), tmp_path / "runs")
+    m = _manifest(run_dir)
+    assert (m["model"], m["effort"], m["model_reported"]) == ("fake-model", "max", "fake-1")
+    assert row_for(run_dir)["model"] == "fake-1"
+
+
+def test_missing_domain_extra_is_named(bundle_dir, plugin_dir, monkeypatch):
+    b = _with_brain(bundle_dir, host="claude", plugin_dir=str(plugin_dir), model="opus", effort="high")
     brain = make_brain(b)
     monkeypatch.setattr(run_mod, "probe_interpreter", lambda py, need_domain=True: {
         "python": "3.12.0", "ok": True, "missing": ["torch", "stable_baselines3"], "harness_version": "9.9.9"})

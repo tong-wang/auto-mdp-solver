@@ -286,6 +286,7 @@ def run_bundle(
     manifest = {
         "run_id": run_id, "name": bundle.name, "variant": bundle.variant,
         "bundle": str(bundle.root), "brain": brain.describe(),
+        "model": bundle.brain.model, "effort": bundle.brain.effort,
         "backend": backend, "caps": bundle.caps.as_dict(),
         "interpreter": python, "host": platform.node(),
         "started": _now(), "ended": None, "status": "running",

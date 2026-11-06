@@ -91,6 +91,7 @@ class BrainSpec:
     extra_args: list[str] = field(default_factory=list)
     env: dict[str, str] = field(default_factory=dict)
     stream: str = "claude"  # which stream shape a ``command`` brain emits
+    effort: str | None = None  # reasoning effort, as the host names it
 
 
 @dataclass
@@ -178,6 +179,12 @@ def _brain(raw: dict) -> BrainSpec:
     stream = raw.get("stream", "claude")
     if not isinstance(stream, str) or not stream:
         raise BundleError("brain.stream must be a non-empty string")
+    effort = raw.get("effort")
+    if effort is not None and (not isinstance(effort, str) or not effort):
+        raise BundleError("brain.effort must be a non-empty string when set")
+    model = raw.get("model")
+    if model is not None and (not isinstance(model, str) or not model):
+        raise BundleError("brain.model must be a non-empty string when set")
     return BrainSpec(
         host=host,
         model=raw.get("model"),
@@ -186,6 +193,7 @@ def _brain(raw: dict) -> BrainSpec:
         extra_args=list(raw.get("extra_args", [])),
         env=dict(env),
         stream=stream,
+        effort=effort,
     )
 
 

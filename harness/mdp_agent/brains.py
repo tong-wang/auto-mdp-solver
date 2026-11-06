@@ -92,6 +92,21 @@ def _binary(name: str) -> list[str]:
     return [] if shutil.which(name) else [f"`{name}` is not on PATH"]
 
 
+def _model_stated(bundle: Bundle, floor: str) -> list[str]:
+    """A host's headless default can sit below the plugin's tested floor
+    (README: Claude Code Opus 5 or above; Codex GPT-5.6 at medium or
+    higher) — the first real run defaulted to Sonnet. An unattended run
+    states its model and effort, so the manifest can too."""
+    out = []
+    if not bundle.brain.model:
+        out.append(f"brain.model is unset — the host's print-mode default may sit below "
+                   f"the plugin's floor ({floor}); state the model explicitly")
+    if not bundle.brain.effort:
+        out.append("brain.effort is unset — the host records no effort of its own, so "
+                   "an unset effort is invisible in the manifest; state it explicitly")
+    return out
+
+
 class ClaudePrintBrain(Brain):
     """``claude -p`` with the plugin loaded from a directory. Permissions are
     bypassed: the run is unattended by definition, and isolation is the
@@ -112,7 +127,7 @@ class ClaudePrintBrain(Brain):
         return f"{self._manifest.get('name', 'auto-mdp-solver')}:mdp-solver"
 
     def preflight(self) -> list[str]:
-        return _binary("claude")
+        return _binary("claude") + _model_stated(self.bundle, "Opus 5 or above")
 
     def launch(self, prompt: str, run_dir: Path, base_env: dict[str, str]) -> Launch:
         caps = self.bundle.caps
@@ -128,6 +143,8 @@ class ClaudePrintBrain(Brain):
             argv += ["--max-budget-usd", str(caps.budget_usd)]
         if self.bundle.brain.model:
             argv += ["--model", self.bundle.brain.model]
+        if self.bundle.brain.effort:
+            argv += ["--effort", self.bundle.brain.effort]
         argv += self.bundle.brain.extra_args
         env = dict(base_env)
         env.update(self.bundle.brain.env)
@@ -136,6 +153,7 @@ class ClaudePrintBrain(Brain):
     def describe(self) -> dict:
         return {
             "host": self.host, "model": self.bundle.brain.model,
+            "effort": self.bundle.brain.effort,
             "plugin_dir": str(self.plugin_dir), "plugin_version": self.plugin_version(),
             "skill": self.skill_name(),
         }
@@ -171,6 +189,7 @@ class CommandBrain(Brain):
 
     def describe(self) -> dict:
         return {"host": self.host, "model": self.bundle.brain.model,
+                "effort": self.bundle.brain.effort,
                 "argv": list(self.bundle.brain.argv), "stream": self.bundle.brain.stream}
 
 
@@ -198,7 +217,7 @@ class CodexBrain(Brain):
         return f"{self._manifest.get('name', 'auto-mdp-solver')}:mdp-solver"
 
     def preflight(self) -> list[str]:
-        return _binary("codex")
+        return _binary("codex") + _model_stated(self.bundle, "GPT-5.6 at medium or higher")
 
     def prepare(self, run_dir: Path) -> None:
         skills = run_dir / ".agents" / "skills"
@@ -217,6 +236,9 @@ class CodexBrain(Brain):
         ]
         if self.bundle.brain.model:
             argv += ["-m", self.bundle.brain.model]
+        if self.bundle.brain.effort:
+            # Codex's config key; the value is TOML, so quote it
+            argv += ["-c", f'model_reasoning_effort="{self.bundle.brain.effort}"']
         argv += self.bundle.brain.extra_args
         argv.append(prompt)
         env = dict(base_env)
@@ -229,6 +251,7 @@ class CodexBrain(Brain):
     def describe(self) -> dict:
         return {
             "host": self.host, "model": self.bundle.brain.model,
+            "effort": self.bundle.brain.effort,
             "plugin_dir": str(self.plugin_dir), "plugin_version": self.plugin_version(),
             "skill": self.skill_name(),
         }
