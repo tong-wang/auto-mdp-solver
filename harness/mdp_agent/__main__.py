@@ -40,6 +40,8 @@ def cmd_check(args) -> int:
     python = args.python or os.environ.get("MDP_SOLVER_PYTHON") or sys.executable
     problems = preflight(bundle, brain, python)
     print(f"preflight ({python}): " + ("OK" if not problems else "; ".join(problems)))
+    for c in brain.cautions():
+        print(f"caution: {c}")
     print("argv: " + " ".join(
         "<prompt>" if a == prompt else shlex.quote(a) for a in launch.argv
     ))

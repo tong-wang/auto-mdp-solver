@@ -59,6 +59,11 @@ class Brain:
         """Problems that would make the launch meaningless; empty = go."""
         return []
 
+    def cautions(self) -> list[str]:
+        """Things a reader of the manifest should know that do not stop the
+        launch; recorded under ``warnings``."""
+        return []
+
     def prepare(self, run_dir: Path) -> None:
         """Host-specific setup inside the run folder, before launch."""
 
@@ -86,6 +91,17 @@ def _plugin_dir(bundle: Bundle) -> tuple[Path, dict]:
     if not (plugin_dir / "skills" / "mdp-solver" / "SKILL.md").is_file():
         raise BundleError(f"{plugin_dir}/skills/mdp-solver/SKILL.md is missing")
     return plugin_dir, json.loads(manifest.read_text())
+
+
+def _exemplar_caution(bundle: Bundle, plugin_dir: Path) -> list[str]:
+    """The skills read the shipped examples as few-shot exemplars, so a
+    bundle named like one is not built, it is copied (the first real run:
+    inv_single_mdp.py byte-identical to the plugin's copy). Fine for a
+    scaffolding test, not evidence of anything."""
+    if (plugin_dir / "skills" / "mdp-solver" / "examples" / bundle.name).is_dir():
+        return [f"{bundle.name!r} is a shipped exemplar in this plugin — mdp-build "
+                "will copy it, not build it; this run is scaffolding, not evidence"]
+    return []
 
 
 def _binary(name: str) -> list[str]:
@@ -128,6 +144,9 @@ class ClaudePrintBrain(Brain):
 
     def preflight(self) -> list[str]:
         return _binary("claude") + _model_stated(self.bundle, "Opus 5 or above")
+
+    def cautions(self) -> list[str]:
+        return _exemplar_caution(self.bundle, self.plugin_dir)
 
     def launch(self, prompt: str, run_dir: Path, base_env: dict[str, str]) -> Launch:
         caps = self.bundle.caps
@@ -218,6 +237,9 @@ class CodexBrain(Brain):
 
     def preflight(self) -> list[str]:
         return _binary("codex") + _model_stated(self.bundle, "GPT-5.6 at medium or higher")
+
+    def cautions(self) -> list[str]:
+        return _exemplar_caution(self.bundle, self.plugin_dir)
 
     def prepare(self, run_dir: Path) -> None:
         skills = run_dir / ".agents" / "skills"

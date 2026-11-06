@@ -390,6 +390,42 @@ def test_codex_brain_links_skills_and_composes_argv(bundle_dir, plugin_dir, tmp_
     assert not brain.enforces_turns and not brain.enforces_budget
 
 
+def test_exemplar_bundle_is_a_recorded_caution(bundle_dir, plugin_dir, tmp_path, monkeypatch):
+    (plugin_dir / "skills" / "mdp-solver" / "examples" / "tiny").mkdir(parents=True)
+    b = _with_brain(bundle_dir, host="claude", plugin_dir=str(plugin_dir), model="opus", effort="high")
+    brain = make_brain(b)
+    (caution,) = brain.cautions()
+    assert "shipped exemplar" in caution and "not evidence" in caution
+    # a non-exemplar name: nothing to say
+    (plugin_dir / "skills" / "mdp-solver" / "examples" / "tiny").rmdir()
+    assert make_brain(b).cautions() == []
+
+
+def test_cautions_land_in_the_manifest_at_launch(bundle_dir, tmp_path, monkeypatch):
+    from mdp_agent.brains import CommandBrain
+
+    monkeypatch.setattr(CommandBrain, "cautions", lambda self: ["scaffolding only"])
+    b = _set_mode(bundle_dir, "stall_file")
+    _, run_dir = _run(b, tmp_path / "runs")
+    assert _manifest(run_dir)["warnings"] == ["scaffolding only"]
+
+
+def test_result_runs_counts_qualifying_runs_only(bundle_dir, tmp_path):
+    b = _set_mode(bundle_dir, "stall_file")
+    _, run_dir = _run(b, tmp_path / "runs")
+    dom = run_dir / "tiny"
+    (dom / "tiny.runplan.json").write_text(json.dumps({"target": "base"}))
+    res = dom / "results" / "base"
+    for name, files in {"benchmark": ["dp.tsv"], "run_a": ["m.zip", "e.tsv"],
+                        "run_b": ["m.zip", "e.tsv"], "figures": ["f.png"],
+                        "half": ["m.zip"]}.items():
+        (res / name).mkdir(parents=True)
+        for f in files:
+            (res / name / f).write_text("")
+    row = row_for(run_dir)
+    assert row["runplan_target"] == "base" and row["result_runs"] == 2
+
+
 def test_unknown_brain_or_stream_is_refused(bundle_dir):
     with pytest.raises(BundleError, match="brain.host"):
         make_brain(_with_brain(bundle_dir, host="gemini"))

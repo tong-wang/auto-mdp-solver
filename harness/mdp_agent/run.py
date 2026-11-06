@@ -290,7 +290,7 @@ def run_bundle(
         "backend": backend, "caps": bundle.caps.as_dict(),
         "interpreter": python, "host": platform.node(),
         "started": _now(), "ended": None, "status": "running",
-        "exit_code": None, "reason": None,
+        "exit_code": None, "reason": None, "warnings": list(brain.cautions()),
     }
     _write_json(run_dir / MANIFEST, manifest)
 
@@ -302,7 +302,7 @@ def run_bundle(
 
     events: list[dict] = []
     tokens_cap = bundle.caps.tokens
-    warnings: list[str] = []
+    warnings: list[str] = list(brain.cautions())
     progress = {"status": "running", "t": 0.0, "events": 0, "gates": [],
                 "last": None, "tokens": 0, "warnings": warnings}
     last_written = [-1e9]

@@ -71,9 +71,12 @@ def row_for(run_dir: str | Path) -> dict:
             target = None
     result_runs = None
     if target and (domain / "results" / str(target)).is_dir():
+        # the gate's rl.artifacts rule: a run dir holds a model and an eval
+        # TSV; figure/probe/tensorboard folders beside them are not runs
         result_runs = sum(
             1 for d in (domain / "results" / str(target)).iterdir()
             if d.is_dir() and d.name != "benchmark"
+            and any(d.glob("*.zip")) and any(d.glob("*.tsv"))
         )
     stall = ""
     if (run_dir / STALL_JSON).is_file():
