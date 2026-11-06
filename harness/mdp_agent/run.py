@@ -29,7 +29,8 @@ from pathlib import Path
 from mdp_agent.backends import BACKENDS, ExecResult
 from mdp_agent.brains import Brain, make_brain
 from mdp_agent.bundle import STALL_FILE, Bundle, BundleError, format_duration
-from mdp_agent.events import STAGE_TABLE, estimate_cost_usd, host_total_tokens, total_tokens
+from mdp_agent.events import (STAGE_TABLE, cache_read_profile, estimate_cost_usd, host_total_tokens,
+                              total_tokens)
 
 EXIT_COMPLETE = 0
 EXIT_BUNDLE = 2
@@ -200,6 +201,19 @@ def compose_prompt(bundle: Bundle, skill: str, invocation: str | None = None) ->
         "included) do not search or fetch at all: the RL solution is built from "
         "the IR, the skills and the plugin only. Every web call is logged with "
         "the stage it fell in.",
+    ]
+    if bundle.context.lean_reading:
+        lines += [
+            "",
+            "Reading discipline. Everything you load is re-read on every call for "
+            "the rest of the run, so read only what the op you are in names: "
+            "`CONTRACTS.md`, `ENVIRONMENT.md`, the op's own `SKILL.md` and the spec "
+            "sections it cites, and the one shipped example whose family matches "
+            "this problem. Do not open the harness source, the other examples, or "
+            "the whole spec unless a gate fails and its output names them. Read a "
+            "file once; do not re-read it to check what it said.",
+        ]
+    lines += [
         "",
         "Finish with the conductor's final report; a run is complete only when "
         f"`mdp_stage {n} --for package` passes and `{n}/{n}_policy.py` exists.",
@@ -306,7 +320,7 @@ def run_bundle(
         "run_id": run_id, "name": bundle.name, "variant": bundle.variant,
         "bundle": str(bundle.root), "brain": brain.describe(),
         "model": bundle.brain.model, "effort": bundle.brain.effort,
-        "backend": backend, "caps": bundle.caps.as_dict(),
+        "backend": backend, "caps": bundle.caps.as_dict(), "context": bundle.context.as_dict(),
         "interpreter": python, "host": platform.node(),
         "started": _now(), "ended": None, "status": "running",
         "exit_code": None, "reason": None, "warnings": list(brain.cautions()),
@@ -462,6 +476,7 @@ def run_bundle(
         "web": [{"t": round(e["t"], 1), "stage": e.get("stage"), "tool": e.get("name"),
                  "target": e.get("target")} for e in events if e.get("web")],
         "tokens": tokens,            # per-call sum, deduplicated by message id: what the caps act on
+        "cache_profile": cache_read_profile(events),  # the per-call cache-read sequence, summarized
         "tokens_host": tokens_host,  # the host's own session total, when the run ended on its own
         "cost_usd": cost,
         "num_turns": (results[-1].get("num_turns") if results else None),

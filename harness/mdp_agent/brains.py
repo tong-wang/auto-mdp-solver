@@ -127,6 +127,14 @@ def _exemplar_caution(bundle: Bundle, plugin_dir: Path) -> list[str]:
     return []
 
 
+def _autocompact_caution(bundle: Bundle, flag: str) -> list[str]:
+    if bundle.context.autocompact_tokens:
+        return [f"context.autocompact_tokens={bundle.context.autocompact_tokens:,} is passed as "
+                f"{flag}: the host's own compaction, at its own moments — not at the stage "
+                "seams; its effect is read off the report's cache_read profile, not assumed"]
+    return []
+
+
 def _binary(name: str) -> list[str]:
     return [] if shutil.which(name) else [f"`{name}` is not on PATH"]
 
@@ -169,7 +177,8 @@ class ClaudePrintBrain(Brain):
         return _binary("claude") + _model_stated(self.bundle, "Opus 5 or above")
 
     def cautions(self) -> list[str]:
-        return _exemplar_caution(self.bundle, self.plugin_dir)
+        return _exemplar_caution(self.bundle, self.plugin_dir) + \
+            _autocompact_caution(self.bundle, "--autocompact")
 
     def launch(self, prompt: str, run_dir: Path, base_env: dict[str, str]) -> Launch:
         caps = self.bundle.caps
@@ -189,6 +198,10 @@ class ClaudePrintBrain(Brain):
             argv += ["--effort", self.bundle.brain.effort]
         if self.bundle.brain.tools_denied:
             argv += ["--disallowedTools", ",".join(self.bundle.brain.tools_denied)]
+        if self.bundle.context.autocompact_tokens:
+            # `--autocompact <auto|tokens>`: "Auto-compact window size (auto, or
+            # 100k–1M tokens)" (claude --help, 2.1.319)
+            argv += ["--autocompact", str(self.bundle.context.autocompact_tokens)]
         argv += self.bundle.brain.extra_args
         env = dict(base_env)
         env.update(self.bundle.brain.env)
@@ -366,6 +379,7 @@ class CodexBrain(Brain):
 
     def cautions(self) -> list[str]:
         out = _exemplar_caution(self.bundle, self.plugin_dir)
+        out += _autocompact_caution(self.bundle, "-c model_auto_compact_token_limit")
         if self.auth == "apikey":
             out.append(f"codex auth: the key is stored in {CODEX_HOME_DIR}/auth.json for the run by "
                        "`codex login --with-api-key` and removed when the launcher finishes — a "
@@ -418,6 +432,10 @@ class CodexBrain(Brain):
         if self.bundle.brain.effort:
             # Codex's config key; the value is TOML, so quote it
             argv += ["-c", f'model_reasoning_effort="{self.bundle.brain.effort}"']
+        if self.bundle.context.autocompact_tokens:
+            # the config key this version carries (codex-cli 0.167.0 binary);
+            # the token count at which Codex compacts the thread
+            argv += ["-c", f"model_auto_compact_token_limit={self.bundle.context.autocompact_tokens}"]
         argv += self.bundle.brain.extra_args
         argv.append(prompt)
         env = dict(base_env)

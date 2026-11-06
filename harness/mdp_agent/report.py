@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 
 from mdp_agent.bundle import STALL_FILE
+from mdp_agent.events import cache_read_profile
 from mdp_agent.run import EVENTS, MANIFEST, STALL_JSON, WEB_FORBIDDEN
 
 OPS = ("build", "solve", "escalate", "interpret", "package")
@@ -20,7 +21,8 @@ COLUMNS = [
     "gate_calls", "failed_tool_calls", "network_calls", "web_calls", "web_in_solve",
     *[f"t_{op}" for op in OPS],
     "tokens_fresh", "tokens_in", "tokens_out", "tokens_cache_read", "tokens_cache_create",
-    "model_calls", "cost_usd", "cost_source", "runplan_target", "result_runs",
+    "model_calls", "cache_read_max", "cache_read_mean", "cache_read_slope",
+    "lean_reading", "autocompact", "cost_usd", "cost_source", "runplan_target", "result_runs",
     "policy_file", "stall",
 ]
 
@@ -65,6 +67,8 @@ def row_for(run_dir: str | Path) -> dict:
         first_gate.setdefault(g["op"], g["t"])
     failed = sum(1 for e in events if e.get("kind") == "tool_result" and e.get("is_error"))
     results = [e for e in events if e.get("kind") == "result"]
+    profile = manifest.get("cache_profile") or cache_read_profile(events)
+    context = manifest.get("context") or {}
 
     runplan = domain / f"{name}.runplan.json"
     target = None
@@ -109,6 +113,10 @@ def row_for(run_dir: str | Path) -> dict:
         "tokens_cache_read": tokens.get("cache_read"),
         "tokens_cache_create": tokens.get("cache_create"),
         "model_calls": tokens.get("calls"),
+        "cache_read_max": profile.get("max"), "cache_read_mean": profile.get("mean"),
+        "cache_read_slope": profile.get("slope"),
+        "lean_reading": context.get("lean_reading", False),
+        "autocompact": context.get("autocompact_tokens"),
         "cost_usd": manifest.get("cost_usd"),
         "cost_source": manifest.get("cost_source") or ("host" if manifest.get("cost_usd") is not None else "none"),
         "runplan_target": target,

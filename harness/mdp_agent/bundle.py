@@ -110,6 +110,20 @@ class BrainSpec:
 
 
 @dataclass
+class ContextSpec:
+    """What the brain carries between calls — the cost driver on every
+    route (secretary on both hosts: ~22–28 M cache-read tokens over 90–131
+    calls, ~240 k per call). Both knobs are recorded in the manifest and
+    the report so rows with and without can be compared."""
+
+    lean_reading: bool = False  # prompt rule: read only the slices the op names
+    autocompact_tokens: int | None = None  # the host's auto-compaction window; None = host default
+
+    def as_dict(self) -> dict:
+        return {"lean_reading": self.lean_reading, "autocompact_tokens": self.autocompact_tokens}
+
+
+@dataclass
 class Bundle:
     root: Path
     name: str
@@ -117,6 +131,7 @@ class Bundle:
     caps: Caps
     brain: BrainSpec
     notes: str = ""
+    context: ContextSpec = field(default_factory=ContextSpec)
 
     @property
     def domain_dir(self) -> Path:
@@ -225,6 +240,19 @@ def _brain(raw: dict) -> BrainSpec:
     )
 
 
+def _context(raw: dict) -> ContextSpec:
+    unknown = set(raw) - {"lean_reading", "autocompact_tokens"}
+    if unknown:
+        raise BundleError(f"job.context: unknown keys {sorted(unknown)}")
+    lean = raw.get("lean_reading", False)
+    if not isinstance(lean, bool):
+        raise BundleError("job.context.lean_reading must be true or false")
+    auto = raw.get("autocompact_tokens")
+    if auto is not None and (isinstance(auto, bool) or not isinstance(auto, int) or auto <= 0):
+        raise BundleError("job.context.autocompact_tokens must be a positive integer (tokens)")
+    return ContextSpec(lean_reading=lean, autocompact_tokens=auto)
+
+
 def load_bundle(path: str | Path) -> Bundle:
     """Read and validate a bundle folder. Raises ``BundleError`` on the first
     problem; the message is meant for a human reading a scheduler log."""
@@ -252,9 +280,13 @@ def load_bundle(path: str | Path) -> Bundle:
     brain_raw = raw.get("brain", {})
     if not isinstance(brain_raw, dict):
         raise BundleError("job.brain must be an object")
+    context_raw = raw.get("context", {})
+    if not isinstance(context_raw, dict):
+        raise BundleError("job.context must be an object")
     bundle = Bundle(
         root=root, name=name, variant=variant, caps=_caps(caps_raw),
         brain=_brain(brain_raw), notes=str(raw.get("notes", "")),
+        context=_context(context_raw),
     )
     if not bundle.domain_dir.is_dir():
         raise BundleError(f"domain folder {bundle.domain_dir} does not exist")

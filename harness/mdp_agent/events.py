@@ -281,6 +281,36 @@ def total_tokens(events: list[dict]) -> dict:
     return tot
 
 
+def cache_read_profile(events: list[dict]) -> dict:
+    """The per-call cache-read sequence, summarized: how much context the
+    brain re-reads on each call and how fast that grows. ``slope`` is the
+    least-squares tokens-per-call over the call index — the figure a
+    context rule or a compaction window is meant to bend. Codex reports
+    usage once per turn, so its profile is one point and the slope None."""
+    seq: list[int] = []
+    seen: set = set()
+    for ev in events:
+        if ev.get("kind") != "usage":
+            continue
+        mid = ev.get("message_id")
+        if mid:
+            if mid in seen:
+                continue
+            seen.add(mid)
+        seq.append(int(ev.get("cache_read") or 0))
+    n = len(seq)
+    if n == 0:
+        return {"calls": 0, "first": None, "last": None, "max": None, "mean": None, "slope": None}
+    slope = None
+    if n >= 2:
+        xm = (n - 1) / 2
+        ym = sum(seq) / n
+        sxx = sum((i - xm) ** 2 for i in range(n))
+        slope = round(sum((i - xm) * (y - ym) for i, y in enumerate(seq)) / sxx, 1)
+    return {"calls": n, "first": seq[0], "last": seq[-1], "max": max(seq),
+            "mean": round(sum(seq) / n), "slope": slope}
+
+
 def host_total_tokens(events: list[dict]) -> dict | None:
     """The host's own session total from the result event (Claude: the
     ``usage`` block; Codex: the turn's usage), in the same keys as

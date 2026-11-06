@@ -676,6 +676,51 @@ def test_codex_config_ignored_lines_are_parsed():
     assert ev["note"] == "host_error" and "ignored" not in ev
 
 
+def test_context_knobs_are_parsed_passed_and_recorded(bundle_dir, plugin_dir, tmp_path, monkeypatch):
+    from mdp_agent.events import cache_read_profile
+    job = json.loads((bundle_dir / "job.json").read_text())
+    # default: off, host default
+    b = load_bundle(bundle_dir)
+    assert b.context.as_dict() == {"lean_reading": False, "autocompact_tokens": None}
+    assert "Reading discipline" not in run_mod.compose_prompt(b, "s")
+    # validation
+    for bad in ({"lean_reading": "yes"}, {"autocompact_tokens": 0}, {"autocompact_tokens": True},
+                {"window": 1}, "x"):
+        job["context"] = bad
+        (bundle_dir / "job.json").write_text(json.dumps(job))
+        with pytest.raises(BundleError, match="job.context"):
+            load_bundle(bundle_dir)
+    # set: the prompt rule and the host flag, recorded in the manifest and the report
+    job["context"] = {"lean_reading": True, "autocompact_tokens": 150_000}
+    job["brain"]["argv"][-1] = "clean"
+    (bundle_dir / "job.json").write_text(json.dumps(job))
+    b = load_bundle(bundle_dir)
+    prompt = run_mod.compose_prompt(b, "s")
+    assert "Reading discipline" in prompt and "the one shipped example" in prompt
+    _, run_dir = _run(b, tmp_path / "runs")
+    m = _manifest(run_dir)
+    assert m["context"] == {"lean_reading": True, "autocompact_tokens": 150_000}
+    assert m["cache_profile"]["calls"] == m["tokens"]["calls"]
+    row = row_for(run_dir)
+    assert row["lean_reading"] is True and row["autocompact"] == 150_000
+    assert "cache_read_slope" in COLUMNS and "autocompact" in COLUMNS
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    _fake_codex_login(monkeypatch)
+    for host, flag in (("claude", "--autocompact"), ("codex", "-c")):
+        bb = _with_brain(bundle_dir, host=host, plugin_dir=str(plugin_dir), model="m", effort="high")
+        brain = make_brain(bb)
+        a = brain.launch("P", tmp_path / f"r-{host}", {}).argv
+        i = a.index(flag) if host == "claude" else a.index("model_auto_compact_token_limit=150000") - 1
+        assert a[i] == flag and a[i + 1] in ("150000", "model_auto_compact_token_limit=150000")
+        assert any("autocompact_tokens=150,000" in c for c in brain.cautions())
+    # the profile: a growing re-read is a positive slope per call
+    evs = [{"kind": "usage", "cache_read": v, "message_id": f"m{i}"} for i, v in enumerate((100, 200, 300))]
+    evs.append({"kind": "usage", "cache_read": 999, "message_id": "m2"})  # a duplicate block: skipped
+    assert cache_read_profile(evs) == {"calls": 3, "first": 100, "last": 300, "max": 300, "mean": 200, "slope": 100.0}
+    assert cache_read_profile([evs[0]])["slope"] is None
+    assert cache_read_profile([])["calls"] == 0
+
+
 def test_identical_host_notes_are_recorded_once(bundle_dir, tmp_path):
     job = json.loads((bundle_dir / "job.json").read_text())
     job["brain"]["argv"][-1] = "codex_notes"
