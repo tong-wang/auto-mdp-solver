@@ -112,6 +112,12 @@ FAKE_BRAIN = textwrap.dedent('''
         assistant([{"type": "tool_use", "id": "t3", "name": "Bash",
                     "input": {"command": "python -m mdp_stage %s --for package" % name}}])
         result()
+    elif mode == "table":
+        assistant([{"type": "tool_use", "id": "s1", "name": "Bash",
+                    "input": {"command": "$MDP_SOLVER_PYTHON -m mdp_stage %s" % name}}])
+        assistant([{"type": "tool_use", "id": "s2", "name": "Bash",
+                    "input": {"command": "ls %s" % name}}])
+        result()
     elif mode == "codex_notes":
         emit({"type": "thread.started", "thread_id": "th-2"})
         for _ in range(2):
@@ -753,8 +759,22 @@ def test_claude_result_records_denials():
 
 def test_gate_detection_from_shell_command():
     assert gate_from_command("$P -m mdp_stage tiny --for solve") == ("tiny", "solve")
-    assert gate_from_command("python -m mdp_stage tiny/") == ("tiny/", None)
+    assert gate_from_command("python -m mdp_stage tiny/") == ("tiny/", "table")
     assert gate_from_command("python -m mdp_ir tiny/tiny_schema.json") is None
+
+
+def test_stage_table_call_is_a_named_gate_that_opens_no_op(bundle_dir, tmp_path):
+    """secretary run 2 (vanda): a bare `mdp_stage <dir>` call showed up as a
+    gate with op None in progress.json — it is the stage table."""
+    job = json.loads((bundle_dir / "job.json").read_text())
+    job["brain"]["argv"][-1] = "table"
+    (bundle_dir / "job.json").write_text(json.dumps(job))
+    _, run_dir = _run(load_bundle(bundle_dir), tmp_path / "runs")
+    prog = json.loads((run_dir / "progress.json").read_text())
+    assert [g["op"] for g in prog["gates"]] == ["build", "table"]
+    stages = [e["stage"] for e in _events(run_dir) if e["kind"] in ("gate", "tool_call")]
+    assert stages == ["build", "build", "build"]  # the table did not move the stage
+    assert row_for(run_dir)["gate_calls"] == 1
 
 
 def test_stream_line_normalization():

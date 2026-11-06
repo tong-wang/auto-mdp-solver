@@ -29,7 +29,7 @@ from pathlib import Path
 from mdp_agent.backends import BACKENDS, ExecResult
 from mdp_agent.brains import Brain, make_brain
 from mdp_agent.bundle import STALL_FILE, Bundle, BundleError, format_duration
-from mdp_agent.events import estimate_cost_usd, host_total_tokens, total_tokens
+from mdp_agent.events import STAGE_TABLE, estimate_cost_usd, host_total_tokens, total_tokens
 
 EXIT_COMPLETE = 0
 EXIT_BUNDLE = 2
@@ -350,8 +350,8 @@ def run_bundle(
         def on_line(line: str, t: float) -> str | None:
             new = brain.parse(line, t)
             for ev in new:
-                if ev["kind"] == "gate" and ev.get("op"):
-                    stage[0] = ev["op"]
+                if ev["kind"] == "gate" and ev.get("op") not in (None, STAGE_TABLE):
+                    stage[0] = ev["op"]  # the stage table opens no op
                 if ev["kind"] in ("tool_call", "gate", "stall_ask"):
                     ev["stage"] = stage[0]
                 ev_out.write(json.dumps(ev, sort_keys=True) + "\n")
@@ -369,7 +369,9 @@ def run_bundle(
                     force = True
                 elif ev["kind"] == "gate":
                     progress["gates"].append({"t": round(t, 1), "op": ev.get("op")})
-                    progress["last"] = f"gate --for {ev.get('op')}"
+                    progress["last"] = (
+                        "stage table" if ev.get("op") == STAGE_TABLE else f"gate --for {ev.get('op')}"
+                    )
                     force = True
                 elif ev["kind"] in ("tool_call", "stall_ask"):
                     progress["last"] = ev.get("name")

@@ -62,13 +62,17 @@ def is_network_command(command: str) -> bool:
     return bool(_NETWORK.search(command or ""))
 
 
-def gate_from_command(command: str) -> tuple[str, str | None] | None:
+STAGE_TABLE = "table"
+
+
+def gate_from_command(command: str) -> tuple[str, str] | None:
     """``(domain_arg, op)`` when the command runs the stage gate, else None;
-    ``op`` is None for the bare stage table."""
+    ``op`` is ``"table"`` for the bare stage table (``mdp_stage <dir>`` with
+    no ``--for``), which reports where the folder stands and opens no op."""
     m = _GATE.search(command)
     if not m:
         return None
-    return m.group(1), m.group(2)
+    return m.group(1), m.group(2) or STAGE_TABLE
 
 
 def events_from_claude_line(line: str, t: float) -> list[dict]:

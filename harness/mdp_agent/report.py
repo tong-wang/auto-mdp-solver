@@ -59,7 +59,7 @@ def row_for(run_dir: str | Path) -> dict:
     tokens = manifest.get("tokens_host") or manifest.get("tokens") or {}
     tokens = {**(manifest.get("tokens") or {}), **tokens}
     calls = [e for e in events if e.get("kind") in ("tool_call", "gate", "stall_ask")]
-    gates = [e for e in events if e.get("kind") == "gate" and e.get("op")]
+    gates = [e for e in events if e.get("kind") == "gate" and e.get("op") not in (None, "table")]
     first_gate = {}
     for g in gates:
         first_gate.setdefault(g["op"], g["t"])
