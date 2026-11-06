@@ -86,7 +86,9 @@ reproducible from the workspace alone.
 **Retry budget: 3 repair attempts per gate, 1 per failing training design
 axis.** When a budget is exhausted, stop and surface the failure — do not
 loop. Ask before launching anything expected to take > 30 minutes of
-compute; run training/tuning as a **background job of the host** and keep
+compute — in an unattended run a pre-approved compute cap stated at launch
+replaces the ask: launch within it, never above it (`mdp-solver` SKILL.md,
+*Unattended runs*); run training/tuning as a **background job of the host** and keep
 working — Claude Code's `run_in_background`, Codex's background terminal
 (`/ps` lists it). Never a bare `nohup … &` from a foreground command: on
 Codex every command runs in its own PID namespace and a detached child dies

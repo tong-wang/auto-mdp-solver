@@ -1,0 +1,112 @@
+"""``report``: one TSV row per run folder, from the three layers the run
+leaves behind — the manifest and the normalized event log (the launcher's
+own, trusted), and the pipeline's records in the domain folder (the run
+plan, the results tree, the wrapper). Aggregation across runs is the
+caller's job; this module only makes the rows comparable."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from mdp_agent.bundle import STALL_FILE
+from mdp_agent.run import EVENTS, MANIFEST, STALL_JSON
+
+OPS = ("build", "solve", "escalate", "interpret", "package")
+
+COLUMNS = [
+    "run_id", "name", "variant", "host", "model", "plugin_version", "status",
+    "exit_code", "reason", "wall_s", "turns", "tool_calls", "shell_calls",
+    "gate_calls", "failed_tool_calls",
+    *[f"t_{op}" for op in OPS],
+    "tokens_in", "tokens_out", "tokens_cache_read", "tokens_cache_create",
+    "cost_usd", "runplan_target", "result_runs", "policy_file", "stall",
+]
+
+
+def _load_events(run_dir: Path) -> list[dict]:
+    p = run_dir / EVENTS
+    if not p.is_file():
+        return []
+    out = []
+    for line in p.read_text().splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+def _fmt(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, float):
+        return f"{v:.4g}" if abs(v) < 1 else f"{v:.1f}"
+    s = str(v).replace("\t", " ").replace("\n", " ")
+    return s
+
+
+def row_for(run_dir: str | Path) -> dict:
+    run_dir = Path(run_dir)
+    manifest = json.loads((run_dir / MANIFEST).read_text())
+    events = _load_events(run_dir)
+    name = manifest.get("name", "")
+    domain = run_dir / name
+    brain = manifest.get("brain") or {}
+    tokens = manifest.get("tokens") or {}
+    calls = [e for e in events if e.get("kind") in ("tool_call", "gate", "stall_ask")]
+    gates = [e for e in events if e.get("kind") == "gate" and e.get("op")]
+    first_gate = {}
+    for g in gates:
+        first_gate.setdefault(g["op"], g["t"])
+    failed = sum(1 for e in events if e.get("kind") == "tool_result" and e.get("is_error"))
+    results = [e for e in events if e.get("kind") == "result"]
+
+    runplan = domain / f"{name}.runplan.json"
+    target = None
+    if runplan.is_file():
+        try:
+            target = json.loads(runplan.read_text()).get("target")
+        except ValueError:
+            target = None
+    result_runs = None
+    if target and (domain / "results" / str(target)).is_dir():
+        result_runs = sum(
+            1 for d in (domain / "results" / str(target)).iterdir()
+            if d.is_dir() and d.name != "benchmark"
+        )
+    stall = ""
+    if (run_dir / STALL_JSON).is_file():
+        stall = json.loads((run_dir / STALL_JSON).read_text()).get("question", "")
+    elif (domain / STALL_FILE).is_file():
+        stall = (domain / STALL_FILE).read_text()
+    stall = " ".join(stall.split())[:160]
+
+    row = {
+        "run_id": manifest.get("run_id"), "name": name,
+        "variant": manifest.get("variant"), "host": brain.get("host"),
+        "model": manifest.get("model_reported") or brain.get("model"),
+        "plugin_version": brain.get("plugin_version"),
+        "status": manifest.get("status"), "exit_code": manifest.get("exit_code"),
+        "reason": manifest.get("reason"), "wall_s": manifest.get("elapsed_s"),
+        "turns": manifest.get("num_turns") or (results[-1].get("num_turns") if results else None),
+        "tool_calls": len(calls),
+        "shell_calls": sum(1 for e in calls if "command" in e),
+        "gate_calls": len(gates), "failed_tool_calls": failed,
+        **{f"t_{op}": (round(first_gate[op], 1) if op in first_gate else None) for op in OPS},
+        "tokens_in": tokens.get("input"), "tokens_out": tokens.get("output"),
+        "tokens_cache_read": tokens.get("cache_read"),
+        "tokens_cache_create": tokens.get("cache_create"),
+        "cost_usd": manifest.get("cost_usd"), "runplan_target": target,
+        "result_runs": result_runs,
+        "policy_file": (domain / f"{name}_policy.py").is_file(),
+        "stall": stall,
+    }
+    return row
+
+
+def tsv(rows: list[dict]) -> str:
+    lines = ["\t".join(COLUMNS)]
+    for r in rows:
+        lines.append("\t".join(_fmt(r.get(c)) for c in COLUMNS))
+    return "\n".join(lines) + "\n"

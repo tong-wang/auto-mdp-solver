@@ -14,6 +14,7 @@ workspace venv on first run.
 | `mdp_gates` | eval-gate comparison of a candidate against baselines under the shared seed protocol | `python -m mdp_gates` |
 | `mdp_tuning` | Optuna tuning driver over a domain's training script | `python -m mdp_tuning <dir> ...` |
 | `mdp_stage` | the pipeline's entry gates — where a domain folder stands, and whether an op may start | `python -m mdp_stage <dir> [--for <op>]` |
+| `mdp_agent` | the headless front door — one unattended run from a job bundle to a packaged policy, under caps, with a manifest, transcript, event log and a scheduler-readable exit code | `mdp-agent check|run|report …` |
 
 ## Install
 

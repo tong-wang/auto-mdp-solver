@@ -27,7 +27,7 @@ The full per-file map lives in `README.md` §Repository layout — keep it
 there, not here. The short version: **two independently-published artifacts**
 in their own subtrees, packaging disjoint — the PyPI wheel ships only the
 `harness/` packages (`mdp_ir`, `mdp_conformance`, `mdp_gates`, `mdp_tuning`,
-`mdp_stage`); the plugin ships only `plugin/` (the `mdp-solver` conductor +
+`mdp_stage`, `mdp_agent`); the plugin ships only `plugin/` (the `mdp-solver` conductor +
 six step skills `mdp-formalize` … `mdp-package`, plus `mdp-contribute` and
 `mdp-propose`). `cases/` and the root-level material ship in neither.
 

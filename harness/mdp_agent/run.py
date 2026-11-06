@@ -1,0 +1,273 @@
+"""One unattended run: prepare, manifest, launch under caps, classify, exit.
+
+The outcome is decided from evidence on disk and in the event log, in this
+order — the first that applies wins:
+
+1. the launcher stopped the brain (walltime, tokens)         → cap
+2. the brain asked (``{name}/STALL.md`` or an ask tool call)  → stall
+3. the brain's own result says a cap ended it (turns, budget) → cap
+4. the brain's result is an error, or it died without one     → brain
+5. the package gate passes and ``{name}_policy.py`` exists   → complete
+6. otherwise                                                   → incomplete
+
+A stall is checked before the brain's error status on purpose: a brain
+that writes the stall file and then ends its turn without a completion
+claim can look like a plain stop to its host."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import platform
+import shutil
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from mdp_agent.backends import BACKENDS, ExecResult
+from mdp_agent.brains import Brain, make_brain
+from mdp_agent.bundle import STALL_FILE, Bundle, format_duration
+from mdp_agent.events import total_tokens
+
+EXIT_COMPLETE = 0
+EXIT_BUNDLE = 2
+EXIT_STALL = 3
+EXIT_CAP = 4
+EXIT_BRAIN = 5
+EXIT_INCOMPLETE = 6
+
+STATUS_OF = {
+    EXIT_COMPLETE: "complete", EXIT_BUNDLE: "bundle", EXIT_STALL: "stall",
+    EXIT_CAP: "cap", EXIT_BRAIN: "brain", EXIT_INCOMPLETE: "incomplete",
+}
+
+MANIFEST = "manifest.json"
+TRANSCRIPT = "transcript.jsonl"
+EVENTS = "events.jsonl"
+STDERR = "brain.stderr"
+STALL_JSON = "stall.json"
+FINAL_GATE = "gate_final.txt"
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def compose_prompt(bundle: Bundle, skill: str) -> str:
+    """The brain's one instruction. The first line names the conductor
+    skill (only the first skill on the line loads; the rest is its
+    argument); the body states the unattended rules that replace the
+    skills' human moments — and nothing about the problem beyond what the
+    domain folder already holds."""
+    n = bundle.name
+    caps = bundle.caps
+    plan = json.loads(bundle.draft_runplan.read_text())
+    lines = [
+        f"/{skill} {n}",
+        "",
+        f"Unattended run of the pipeline on `{n}/`. Phase A is done: the frozen, "
+        f"signed-off IR is `{n}/{n}_schema.json` with `{n}.signoff.json` and "
+        f"`{n}.restatement.md` beside it. Start at `mdp-build` and conduct "
+        "through `mdp-package`, running each op's entry gate between ops as the "
+        "conductor says.",
+        "",
+        f"A run plan is supplied at `{n}/{n}.runplan.draft.json` — `mdp-solve` "
+        "takes it as the confirmed Stage-0 answer and asks nothing; it still "
+        f"writes `{n}.runplan.json` itself. Target: {plan.get('target')!r} "
+        f"({plan.get('target_kind')}, {plan.get('strategy')}); escalation budget: "
+        f"{plan.get('escalation_budget')!r}.",
+        "",
+        "Caps, enforced from outside this session — plan the campaign to finish "
+        "inside them:",
+        f"- walltime: {format_duration(caps.walltime_s)} for the whole run, "
+        "training included; a run still going at the cap is killed, not scored.",
+    ]
+    if caps.compute_preapproved_s is not None:
+        lines.append(
+            f"- compute: launches up to {format_duration(caps.compute_preapproved_s)} "
+            "each are pre-approved — launch them without asking; do not launch "
+            "anything expected to exceed that."
+        )
+    else:
+        lines.append(
+            "- compute: every launch that fits the walltime is pre-approved; "
+            "launch without asking."
+        )
+    if caps.tokens:
+        lines.append(f"- tokens: {caps.tokens:,} processed in total.")
+    if caps.budget_usd:
+        lines.append(f"- spend: ${caps.budget_usd:g}.")
+    if caps.max_turns:
+        lines.append(f"- turns: {caps.max_turns}.")
+    if caps.escalation_rounds is not None:
+        lines.append(
+            f"- escalation: at most {caps.escalation_rounds} L2+ round(s), and only "
+            "on a healthy-build gap at L1 as the run plan allows."
+        )
+    if caps.cores:
+        lines.append(f"- cores: {caps.cores} available to training.")
+    lines += [
+        "",
+        "Unattended rules. No human is present; ask no questions and wait for "
+        "no answer. Opening L2+ is decided by the run plan's budget, not by "
+        "asking. If you reach a point where a step skill requires a human "
+        f"answer or a sign-off you cannot derive, write the question to "
+        f"`{n}/{STALL_FILE}` — one paragraph: what you need, why, and where the "
+        "pipeline stands — and end the turn without a completion claim. "
+        f"Run training as a background job of the host and watch its log. The "
+        "interpreter is `$MDP_SOLVER_PYTHON`, already provisioned with the "
+        "harness and the domain extra; use it for every command and do not "
+        "create or install into another environment.",
+        "",
+        "Finish with the conductor's final report; a run is complete only when "
+        f"`mdp_stage {n} --for package` passes and `{n}/{n}_policy.py` exists.",
+    ]
+    if bundle.notes:
+        lines += ["", bundle.notes.strip()]
+    return "\n".join(lines)
+
+
+def is_complete(domain_dir: Path, name: str) -> tuple[bool, str]:
+    """The package gate passes and the deployable wrapper exists. Returns
+    (verdict, the gate's printed report)."""
+    from mdp_stage import run_gate
+
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            _, code = run_gate(domain_dir, "package")
+    except Exception as exc:  # the gate must report, never take the run down
+        return False, f"package gate raised {type(exc).__name__}: {exc}"
+    policy = domain_dir / f"{name}_policy.py"
+    report = buf.getvalue()
+    if not policy.is_file():
+        report += f"\n{policy.name}: MISSING\n"
+    return code == 0 and policy.is_file(), report
+
+
+def _write_json(path: Path, doc: dict) -> None:
+    path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+
+
+def classify(
+    run_dir: Path, bundle: Bundle, exec_result: ExecResult, events: list[dict]
+) -> tuple[int, str]:
+    """(exit code, reason) per the module docstring."""
+    if exec_result.stopped_by:
+        return EXIT_CAP, exec_result.stopped_by
+    stall_path = run_dir / bundle.name / STALL_FILE
+    asks = [e for e in events if e.get("kind") == "stall_ask"]
+    if stall_path.is_file() or asks:
+        question = stall_path.read_text() if stall_path.is_file() else asks[0].get("question", "")
+        _write_json(run_dir / STALL_JSON, {
+            "question": question,
+            "source": "stall_file" if stall_path.is_file() else "ask_tool",
+            "asks": len(asks), "t": (asks[0]["t"] if asks else None),
+        })
+        return EXIT_STALL, "stall"
+    results = [e for e in events if e.get("kind") == "result"]
+    if results:
+        last = results[-1]
+        sub = str(last.get("subtype") or "")
+        if sub.startswith("error_max"):
+            return EXIT_CAP, sub.removeprefix("error_")
+        if last.get("is_error") or sub.startswith("error"):
+            return EXIT_BRAIN, sub or "error"
+    elif exec_result.returncode != 0:
+        return EXIT_BRAIN, f"brain exited {exec_result.returncode} without a result"
+    ok, report = is_complete(run_dir / bundle.name, bundle.name)
+    (run_dir / FINAL_GATE).write_text(report)
+    if ok:
+        return EXIT_COMPLETE, "complete"
+    if exec_result.returncode not in (0, None) and not results:
+        return EXIT_BRAIN, f"brain exited {exec_result.returncode}"
+    return EXIT_INCOMPLETE, "ended without completing"
+
+
+def run_bundle(
+    bundle: Bundle,
+    out_dir: str | Path,
+    *,
+    run_id: str | None = None,
+    interpreter: str | None = None,
+    backend: str = "local",
+    brain: Brain | None = None,
+) -> tuple[int, Path]:
+    """Execute one run. Returns (exit code, run folder). Raises only on a
+    problem with the launch itself (bad backend, unwritable folder) — every
+    outcome of the brain is an exit code."""
+    brain = brain or make_brain(bundle)
+    try:
+        backend_cls = BACKENDS[backend]
+    except KeyError:
+        raise ValueError(f"unknown backend {backend!r}; known: {', '.join(sorted(BACKENDS))}") from None
+    run_id = run_id or f"{bundle.name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    run_dir = Path(out_dir).resolve() / run_id
+    if run_dir.exists():
+        raise FileExistsError(f"run folder {run_dir} already exists")
+    run_dir.mkdir(parents=True)
+    shutil.copytree(bundle.domain_dir, run_dir / bundle.name)
+    python = interpreter or os.environ.get("MDP_SOLVER_PYTHON") or sys.executable
+    skill = getattr(brain, "skill_name", lambda: "auto-mdp-solver:mdp-solver")()
+    prompt = compose_prompt(bundle, skill)
+    (run_dir / "prompt.md").write_text(prompt + "\n")
+
+    manifest = {
+        "run_id": run_id, "name": bundle.name, "variant": bundle.variant,
+        "bundle": str(bundle.root), "brain": brain.describe(),
+        "backend": backend, "caps": bundle.caps.as_dict(),
+        "interpreter": python, "host": platform.node(),
+        "started": _now(), "ended": None, "status": "running",
+        "exit_code": None, "reason": None,
+    }
+    _write_json(run_dir / MANIFEST, manifest)
+
+    base_env = dict(os.environ)
+    base_env["MDP_SOLVER_PYTHON"] = python
+    launch = brain.launch(prompt, run_dir, base_env)
+    manifest["argv"] = _redact_prompt(launch.argv, prompt)
+    _write_json(run_dir / MANIFEST, manifest)
+
+    events: list[dict] = []
+    tokens_cap = bundle.caps.tokens
+
+    with open(run_dir / EVENTS, "a", buffering=1) as ev_out:
+
+        def on_line(line: str, t: float) -> str | None:
+            new = brain.parse(line, t)
+            for ev in new:
+                ev_out.write(json.dumps(ev, sort_keys=True) + "\n")
+            events.extend(new)
+            if tokens_cap and any(e["kind"] == "usage" for e in new):
+                if total_tokens(events)["total"] > tokens_cap:
+                    return "tokens"
+            return None
+
+        exec_result = backend_cls().execute(
+            launch, walltime_s=bundle.caps.walltime_s, on_line=on_line,
+            stdout_path=run_dir / TRANSCRIPT, stderr_path=run_dir / STDERR,
+        )
+
+    code, reason = classify(run_dir, bundle, exec_result, events)
+    results = [e for e in events if e.get("kind") == "result"]
+    inits = [e for e in events if e.get("kind") == "init"]
+    manifest.update({
+        "ended": _now(), "status": STATUS_OF[code], "exit_code": code,
+        "reason": reason, "elapsed_s": round(exec_result.elapsed_s, 1),
+        "brain_returncode": exec_result.returncode,
+        "stopped_by": exec_result.stopped_by,
+        "session_id": (inits[0].get("session_id") if inits else None),
+        "model_reported": (inits[0].get("model") if inits else None),
+        "tokens": total_tokens(events),
+        "cost_usd": (results[-1].get("cost_usd") if results else None),
+        "num_turns": (results[-1].get("num_turns") if results else None),
+    })
+    _write_json(run_dir / MANIFEST, manifest)
+    return code, run_dir
+
+
+def _redact_prompt(argv: list[str], prompt: str) -> list[str]:
+    """The prompt is saved on its own; the manifest's argv names it by file."""
+    return ["<prompt.md>" if a == prompt else a for a in argv]

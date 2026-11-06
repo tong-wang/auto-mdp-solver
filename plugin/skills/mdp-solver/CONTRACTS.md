@@ -96,6 +96,26 @@ preconditions would be no gate. Neither file is consulted by generated code —
 they are pipeline state, not domain state, so the portable-domain contract is
 untouched.
 
+## Unattended operation
+
+`mdp-agent run <bundle>` (the harness's headless front door) launches the
+conductor on a copy of the domain folder with no human present. Two
+conventions carry that, neither a state file:
+
+- **`{name}/{name}.runplan.draft.json`** — the supplied run plan, written
+  by whoever prepared the bundle (the interview sitting, or a hand). It has
+  the shape of `{name}.runplan.json`; `mdp-solve` consumes it as the
+  confirmed Stage-0 answer and **still writes `{name}.runplan.json`
+  itself** — the single-writer rule above is untouched.
+- **`{name}/STALL.md`** — written by the brain when a step needs a human
+  answer the launch's caps do not supply (`mdp-solver` SKILL.md, *Unattended
+  runs*). Its presence is the run's result; the launcher exits with a
+  distinct code. A bundle must not ship one.
+
+Caps (walltime, compute pre-approval, tokens, escalation rounds) arrive in
+the launch prompt and are enforced from outside the session; the skills'
+asks become bounds. Everything else is the attended pipeline, unchanged.
+
 ## Pre-split domains
 
 A domain formalized before this convention has no sign-off file, so every

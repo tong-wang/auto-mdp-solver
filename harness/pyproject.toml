@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "auto-mdp-solver"
-version = "0.11.14"
+version = "0.12.0"
 description = "MDP solver pipeline: IR schema + interpreter, conformance harness, eval gates, and Optuna tuning driver for building trained RL policies from formalized decision problems."
 readme = "README.md"
 license = "MIT"
@@ -49,9 +49,15 @@ dev = [
     "pytest>=8,<10",
 ]
 
+# The headless front door (AGENT_PLAN §16): run the pipeline unattended from
+# a job bundle. Torch-free like the rest of the base install — the brain it
+# launches uses whatever interpreter `--python` / $MDP_SOLVER_PYTHON names.
+[project.scripts]
+mdp-agent = "mdp_agent.__main__:cli"
+
 [project.urls]
 Repository = "https://github.com/tong-wang/auto-mdp-solver"
 Issues = "https://github.com/tong-wang/auto-mdp-solver/issues"
 
 [tool.setuptools]
-packages = ["mdp_ir", "mdp_conformance", "mdp_gates", "mdp_tuning", "mdp_stage"]
+packages = ["mdp_ir", "mdp_conformance", "mdp_gates", "mdp_tuning", "mdp_stage", "mdp_agent"]

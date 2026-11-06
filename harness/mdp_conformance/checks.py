@@ -267,7 +267,7 @@ def check_no_param(h: DomainHandle) -> CheckResult:
 # core dependencies, `[domain]`'s direct requirements, and what
 # stable-baselines3 and its `[extra]` bring. Import names, not distribution
 # names; `test_conformance_imports.py` keeps this in step with pyproject.
-HARNESS_IMPORTS = frozenset({"mdp_ir", "mdp_conformance", "mdp_gates", "mdp_tuning", "mdp_stage"})
+HARNESS_IMPORTS = frozenset({"mdp_ir", "mdp_conformance", "mdp_gates", "mdp_tuning", "mdp_stage", "mdp_agent"})
 DOMAIN_IMPORTS = frozenset({
     "numpy", "pydantic", "gymnasium", "optuna",                          # core
     "stable_baselines3", "sb3_contrib", "pandas", "plotly", "pytest",    # [domain]

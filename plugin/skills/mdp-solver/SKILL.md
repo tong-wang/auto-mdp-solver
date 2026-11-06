@@ -73,11 +73,24 @@ Branching is decided by evidence, not preference:
   you there.
 
 The run plan is the one seam between attended and unattended operation: if
-the user supplied a run-plan file up front, `mdp-solve` consumes it instead
-of asking (see its Stage 0). Everything else already runs on gates. The
-human moments the conductor itself owns are the >30-minute compute ask
-(`ENVIRONMENT.md`) and the final report; each step's own rules (the
-Phase-A interview, the run-plan round, sign-offs) belong to the steps.
+the user supplied a run-plan file up front (by convention
+`{name}/{name}.runplan.draft.json`, which is how `mdp-agent run` hands one
+over), `mdp-solve` consumes it instead of asking (see its Stage 0).
+Everything else already runs on gates. The human moments the conductor
+itself owns are the >30-minute compute ask (`ENVIRONMENT.md`) and the final
+report; each step's own rules (the Phase-A interview, the run-plan round,
+sign-offs) belong to the steps.
+
+**Unattended runs.** When the launch states caps — a pre-approved compute
+budget per launch, an escalation budget, a walltime — those caps *are* the
+answers: a launch within the pre-approved budget goes without asking, L2+
+opens within the run plan's escalation budget without asking, and nothing
+above a cap is launched. If a step still needs a human — a sign-off that
+cannot be derived, a cap too small for the plan it allows — write the
+question to `{name}/STALL.md` (what is needed, why, and where the pipeline
+stands) and end the turn without a completion claim: the launcher reads
+that file as the run's result. Never answer your own question, and never
+let a guess stand in for a sign-off.
 
 ## Final report
 

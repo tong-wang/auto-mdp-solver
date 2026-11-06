@@ -256,6 +256,7 @@ Has its own `pyproject.toml`; deliberately torch-free at base install (the
 | `harness/mdp_gates/` | eval-gate comparison (`python -m mdp_gates`) |
 | `harness/mdp_tuning/` | Optuna tuning driver (`python -m mdp_tuning <domain-dir> ...`) |
 | `harness/mdp_stage/` | pipeline entry gates (`python -m mdp_stage <domain-dir> [--for <op>]`) — the split ops' executable entry re-validation, incl. the always-on freeze check against `{name}.signoff.json` |
+| `harness/mdp_agent/` | the headless front door (`mdp-agent run <bundle>`) — one unattended Phase-B run from a job bundle (IR + sign-off + restatement + draft run plan + caps) to a packaged policy, with a launch manifest, the raw transcript, a normalized event log and a scheduler-readable exit code; `report` makes one TSV row per run |
 
 ### `plugin/` — the plugin (Claude Code, Codex)
 

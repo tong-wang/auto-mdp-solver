@@ -46,9 +46,9 @@ Phase A froze the *whole* scenario set; one solve pass does **not** run all
 of it. Before launching anything, confirm a **run plan** with the human (a
 question round under the interaction rules in `INTERVIEW.md`) — and treat
 it as a live choice, not a Phase-A relic to rubber-stamp. When the user
-supplied a run-plan file up front (the unattended path), take it as the
-confirmed answer and skip the round — that supplied-vs-asked fork is the only
-behavioural difference:
+supplied a run-plan file up front (the unattended path; by convention
+`{name}/{name}.runplan.draft.json`), take it as the confirmed answer and skip
+the round — that supplied-vs-asked fork is the only behavioural difference:
 
 - **Target.** Choose what this pass actually builds baselines / trains /
   evaluates against — one `SCENARIOS` entry (a fixed scenario or a world
@@ -198,5 +198,7 @@ derivation misfired; recheck it against the spec-§8.6 table. **Competitive**
 to `mdp-interpret`. **Gap with a healthy build** → escalation is on the
 table: report the gap, the budget the run plan grants, and hand to
 `mdp-escalate` — opening L2+ is a decision the human hears about, never a
-default. Either way the leaderboard rows this pass produced (L0 and L1,
-clearly labeled) are the durable exit.
+default (unattended: the run plan's escalation budget *is* that decision —
+within it, hand over; outside it, stop and report). Either way the
+leaderboard rows this pass produced (L0 and L1, clearly labeled) are the
+durable exit.
