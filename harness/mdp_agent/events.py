@@ -41,6 +41,9 @@ _GATE = re.compile(r"-m\s+mdp_stage\s+(\S+)(?:.*?--for\s+(\w+))?")
 SNIPPET = 200
 
 
+_IGNORED_RE = re.compile(r"^\s*(?P<source>[^\n]+?):\s*`(?P<key>[^`]+)` is ignored", re.M)
+
+
 def _snip(text, n: int = SNIPPET) -> str:
     s = str(text or "")
     s = " ".join(s.split())
@@ -214,8 +217,19 @@ def events_from_codex_line(line: str, t: float) -> list[dict]:
                             "is_error": bool(code not in (0, None)),
                             "snippet": _snip(item.get("aggregated_output"))})
         elif itype == "error" and kind == "item.completed":
-            out.append({"t": t, "kind": "note", "note": "host_error",
-                        "detail": _snip(item.get("message"), 500)})
+            msg = str(item.get("message") or "")
+            ev = {"t": t, "kind": "note", "note": "host_error", "detail": _snip(msg, 500)}
+            ignored = [{"source": m.group("source").strip(), "key": m.group("key")}
+                       for m in _IGNORED_RE.finditer(msg)]
+            if ignored:
+                # "Codex is ignoring N unrecognized configuration settings …
+                # <source>: `<key>` is ignored" — keys a config SOURCE set that
+                # this Codex does not know. The source names whose settings
+                # were dropped: the smoke run's three were the account's
+                # managed-requirements bundle, not the launcher's -c flags
+                # (its rollout shows effort/approval/sandbox as passed).
+                ev.update({"note": "config_ignored", "ignored": ignored})
+            out.append(ev)
     elif kind == "turn.completed":
         u = d.get("usage") or {}
         if isinstance(u, dict):

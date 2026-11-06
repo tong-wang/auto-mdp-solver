@@ -504,19 +504,41 @@ def test_claude_brain_needs_a_plugin_dir(bundle_dir, monkeypatch):
         make_brain(b)
 
 
-def test_codex_brain_links_skills_and_composes_argv(bundle_dir, plugin_dir, tmp_path):
+def _fake_codex_login(monkeypatch):
+    """Stand in for `codex login --with-api-key`: record the call, write the
+    auth file the real one writes (0.167.0 shape)."""
+    calls = []
+
+    def login(home, key):
+        calls.append((home, key))
+        (home / "auth.json").write_text(json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": key}))
+
+    monkeypatch.setattr("mdp_agent.brains.codex_login_with_key", login)
+    return calls
+
+
+def test_codex_brain_links_skills_and_composes_argv(bundle_dir, plugin_dir, tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    logins = _fake_codex_login(monkeypatch)
     b = _with_brain(bundle_dir, host="codex", plugin_dir=str(plugin_dir), model="gpt-x",
                     effort="high", extra_args=["-c", "model_provider=deepseek"])
     brain = make_brain(b)
-    assert isinstance(brain, CodexBrain)
+    assert isinstance(brain, CodexBrain) and brain.auth == "apikey"
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     brain.prepare(run_dir)
     links = sorted(p.name for p in (run_dir / ".agents" / "skills").iterdir())
     assert links == ["mdp-build", "mdp-solver"]
     assert (run_dir / ".agents" / "skills" / "mdp-solver" / "SKILL.md").is_file()
-    brain.prepare(run_dir)  # idempotent
-    a = brain.launch("PROMPT", run_dir, {}).argv
+    brain.prepare(run_dir)  # idempotent: one login, the stored key reused
+    assert logins == [(run_dir / ".codex_home", "sk-test")]
+    launch = brain.launch("PROMPT", run_dir, {"HOME": "/h"})
+    a = launch.argv
+    assert launch.env["CODEX_HOME"] == str(run_dir / ".codex_home") and launch.env["HOME"] == "/h"
+    assert "sk-test" not in " ".join(a)
+    assert "preferred_auth_method" not in " ".join(a)  # ignored by 0.167.0; the stored login is the auth
+    assert brain.describe()["auth"] == "apikey" and brain.describe()["codex_home"] == ".codex_home"
+    assert any("removed when the launcher finishes" in c for c in brain.cautions())
     assert a[:3] == ["codex", "exec", "--json"]
     assert "--dangerously-bypass-approvals-and-sandbox" in a and "--skip-git-repo-check" in a
     assert "--ignore-user-config" in a
@@ -532,6 +554,108 @@ def test_codex_brain_links_skills_and_composes_argv(bundle_dir, plugin_dir, tmp_
     assert a[-3:] == ["-c", "model_provider=deepseek", "PROMPT"]
     assert a[a.index("-m") + 2:a.index("-m") + 4] == ["-c", 'model_reasoning_effort="high"']
     assert not brain.enforces_turns and not brain.enforces_budget
+
+
+def test_codex_auth_needs_a_key_or_an_operator_home(bundle_dir, plugin_dir, tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY_FILE", raising=False)
+    monkeypatch.setattr("mdp_agent.brains.shutil.which", lambda name: "/usr/bin/x")
+    b = _with_brain(bundle_dir, host="codex", plugin_dir=str(plugin_dir), model="gpt-5.6", effort="high")
+    brain = make_brain(b)
+    assert brain.auth is None
+    (problem,) = brain.preflight()
+    assert "OPENAI_API_KEY" in problem and "brain.env.CODEX_HOME" in problem
+    # a key file: read at login time, never on argv
+    keyfile = tmp_path / "key.txt"
+    keyfile.write_text("sk-from-file\n")
+    logins = _fake_codex_login(monkeypatch)
+    b = _with_brain(bundle_dir, host="codex", plugin_dir=str(plugin_dir), model="gpt-5.6",
+                    effort="high", env={"OPENAI_API_KEY_FILE": str(keyfile)})
+    brain = make_brain(b)
+    assert brain.auth == "apikey" and brain.preflight() == []
+    run_dir = tmp_path / "r1"
+    run_dir.mkdir()
+    brain.prepare(run_dir)
+    assert logins == [(run_dir / ".codex_home", "sk-from-file")]
+    # an operator's own home: no login of ours, that home's rules apply
+    b = _with_brain(bundle_dir, host="codex", plugin_dir=str(plugin_dir), model="gpt-5.6",
+                    effort="high", env={"CODEX_HOME": "/h/.codex"})
+    brain = make_brain(b)
+    assert brain.auth == "home" and brain.preflight() == []
+    run_dir = tmp_path / "r2"
+    run_dir.mkdir()
+    brain.prepare(run_dir)
+    assert logins == [(tmp_path / "r1" / ".codex_home", "sk-from-file")]  # unchanged
+    assert brain.launch("P", run_dir, {}).env["CODEX_HOME"] == "/h/.codex"
+    assert any("managed requirements apply" in c for c in brain.cautions())
+    assert brain.describe()["codex_home"] == "/h/.codex"
+
+
+def test_codex_finish_removes_the_key_and_reads_the_rollout(bundle_dir, plugin_dir, tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    _fake_codex_login(monkeypatch)
+    b = _with_brain(bundle_dir, host="codex", plugin_dir=str(plugin_dir), model="gpt-x", effort="high")
+    brain = make_brain(b)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    brain.prepare(run_dir)
+    home = run_dir / ".codex_home"
+    assert (home / "auth.json").is_file()
+    # nothing to read back yet: the brain never ran
+    assert brain.finish(run_dir) == {} and not (home / "auth.json").exists()
+    # the rollout codex writes (0.167.0 shape, as captured from the smoke run)
+    sess = home / "sessions" / "2026" / "11" / "06"
+    sess.mkdir(parents=True)
+    (sess / "rollout-x.jsonl").write_text("\n".join([
+        json.dumps({"type": "session_meta", "payload": {"id": "th"}}),
+        json.dumps({"type": "turn_context", "payload": {
+            "model": "gpt-x", "effort": "medium", "approval_policy": "never",
+            "sandbox_policy": {"type": "danger-full-access"}}}),
+    ]) + "\n")
+    facts = brain.finish(run_dir)
+    assert facts["model_reported"] == "gpt-x" and facts["effort_reported"] == "medium"
+    assert facts["approval_policy"] == "never" and facts["sandbox_policy"] == "danger-full-access"
+    assert facts["rollout"].startswith(".codex_home/sessions/")
+
+
+def test_manifest_records_what_the_host_says_it_ran(bundle_dir, tmp_path):
+    from mdp_agent.brains import CommandBrain
+
+    class Reporting(CommandBrain):
+        def finish(self, run_dir):
+            (run_dir / "finished").write_text("")
+            return {"model_reported": "fake-model", "effort_reported": "low", "sandbox_policy": "none"}
+
+    job = json.loads((bundle_dir / "job.json").read_text())
+    job["brain"]["argv"][-1] = "clean"
+    job["brain"]["model"], job["brain"]["effort"] = "fake-model", "high"
+    (bundle_dir / "job.json").write_text(json.dumps(job))
+    b = load_bundle(bundle_dir)
+    _, run_dir = _run(b, tmp_path / "runs", brain=Reporting(b))
+    m = _manifest(run_dir)
+    assert (run_dir / "finished").exists()
+    assert m["model_reported"] == "fake-model" and m["effort_reported"] == "low"
+    assert m["host_settings"] == {"sandbox_policy": "none"}
+    assert [w for w in m["warnings"] if w.startswith("effort not applied")] == \
+        ["effort not applied: high requested, the host ran low"]
+    assert not any(w.startswith("model not applied") for w in m["warnings"])
+
+
+def test_codex_config_ignored_lines_are_parsed():
+    msg = ("Codex is ignoring 3 unrecognized configuration settings. Check for typos or deprecated settings.\n"
+           "  requirements (enterprise-managed requirements Baseline (8effda66)): `approval` is ignored.\n"
+           "  requirements (enterprise-managed requirements Baseline (8effda66)): `model_reasoning_effort` is ignored.\n"
+           "  session-flags: `preferred_auth_method` is ignored.")
+    (ev,) = events_from_codex_line(json.dumps({"type": "item.completed",
+                                               "item": {"id": "e", "type": "error", "message": msg}}), 1.0)
+    assert ev["kind"] == "note" and ev["note"] == "config_ignored"
+    assert [i["key"] for i in ev["ignored"]] == ["approval", "model_reasoning_effort", "preferred_auth_method"]
+    assert ev["ignored"][0]["source"].startswith("requirements (enterprise-managed")
+    assert ev["ignored"][2]["source"] == "session-flags"
+    # a plain host error stays what it was
+    (ev,) = events_from_codex_line(json.dumps({"type": "item.completed",
+                                               "item": {"id": "e", "type": "error", "message": "boom"}}), 1.0)
+    assert ev["note"] == "host_error" and "ignored" not in ev
 
 
 def test_identical_host_notes_are_recorded_once(bundle_dir, tmp_path):
@@ -629,6 +753,7 @@ def test_unset_model_or_effort_fails_preflight(bundle_dir, plugin_dir, monkeypat
     problems = run_mod.preflight(b, make_brain(b), sys.executable)
     assert any("brain.model is unset" in p and "Opus 5" in p for p in problems)
     assert any("brain.effort is unset" in p for p in problems)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     b = _with_brain(bundle_dir, host="codex", plugin_dir=str(plugin_dir), model="gpt-5.6")
     (problem,) = run_mod.preflight(b, make_brain(b), sys.executable)
     assert "brain.effort" in problem

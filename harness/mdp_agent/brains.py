@@ -11,7 +11,13 @@ so runs under different brains are bounded the same way.
               run folder's ``.agents/skills/`` and the user's config ignored
               so no installed copy of the plugin shadows them; a first line
               ``$auto-mdp-solver:mdp-solver <name>`` loads the conductor
-              (both verified, codex-cli 0.159.0, 2026-11-06).
+              (both verified, codex-cli 0.159.0, 2026-11-06). Auth is the
+              run's own: a fresh ``CODEX_HOME`` inside the run folder holds
+              the operator's API key (``codex login --with-api-key`` from
+              ``OPENAI_API_KEY``), so the user's ChatGPT login and its
+              managed requirements never apply (verified 0.167.0: an env
+              key alone is "Not logged in" under a fresh home, and
+              ``preferred_auth_method`` is ignored).
 ``command`` — any argv that emits one of the two stream shapes on stdout
               (``brain.stream``: ``claude`` default, or ``codex``); the
               prompt arrives in ``$MDP_AGENT_PROMPT``. The test double, and
@@ -26,6 +32,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -73,6 +80,12 @@ class Brain:
 
     def prepare(self, run_dir: Path) -> None:
         """Host-specific setup inside the run folder, before launch."""
+
+    def finish(self, run_dir: Path) -> dict:
+        """After the brain exits (however): remove what must not outlive the
+        run, and return what the host's own records say about it
+        (``model_reported``, ``effort_reported``, …) for the manifest."""
+        return {}
 
     def launch(self, prompt: str, run_dir: Path, base_env: dict[str, str]) -> Launch:
         raise NotImplementedError
@@ -224,22 +237,102 @@ class CommandBrain(Brain):
                 "argv": list(self.bundle.brain.argv), "stream": self.bundle.brain.stream}
 
 
+CODEX_HOME_DIR = ".codex_home"
+CODEX_KEY_VAR = "OPENAI_API_KEY"
+CODEX_KEY_FILE_VAR = "OPENAI_API_KEY_FILE"
+
+
+def codex_login_with_key(home: Path, key: str) -> None:
+    """Store the key in ``home`` the way Codex itself does: ``codex login
+    --with-api-key`` reads it from stdin, so it is on no command line and in
+    no manifest. (0.167.0: "API key saved. Authentication is checked when you
+    send a request.")"""
+    env = dict(os.environ)
+    env["CODEX_HOME"] = str(home)
+    r = subprocess.run(["codex", "login", "--with-api-key"], input=key + "\n",
+                       env=env, capture_output=True, text=True)
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout).replace(key, "***").strip()
+        raise BundleError(f"codex login --with-api-key failed ({r.returncode}): {err[:500]}")
+
+
+def codex_reported_settings(home: Path) -> dict:
+    """What Codex itself recorded for the run: the first ``turn_context`` of
+    the rollout it wrote under ``home/sessions/`` carries the model, effort,
+    approval and sandbox policies actually in force (0.167.0 shape:
+    ``{"type": "turn_context", "payload": {"model", "effort",
+    "approval_policy", "sandbox_policy": {"type"}}}``). Empty when the
+    rollout is absent — the readback is evidence, never a guess."""
+    out: dict = {}
+    for rollout in sorted((home / "sessions").rglob("rollout-*.jsonl")) if (home / "sessions").is_dir() else []:
+        try:
+            with open(rollout) as fh:
+                for line in fh:
+                    if '"turn_context"' not in line:
+                        continue
+                    d = json.loads(line)
+                    if d.get("type") != "turn_context":
+                        continue
+                    pl = d.get("payload") or {}
+                    sb = pl.get("sandbox_policy")
+                    out = {"model_reported": pl.get("model"), "effort_reported": pl.get("effort"),
+                           "approval_policy": pl.get("approval_policy"),
+                           "sandbox_policy": (sb.get("type") if isinstance(sb, dict) else sb),
+                           "rollout": str(rollout.relative_to(home.parent))}
+                    return out
+        except (OSError, ValueError):
+            continue
+    return out
+
+
 class CodexBrain(Brain):
     """``codex exec --json`` on the run folder, approvals and sandbox bypassed
     (the container is the sandbox, as for Claude). The plugin's skills are
     linked into ``<run_dir>/.agents/skills/`` — Codex discovers them there
-    under a fresh ``CODEX_HOME`` and lists them under the plugin-qualified
-    name. Codex enforces no turn or budget cap of its own; walltime and
-    tokens are the launcher's on every brain. A custom model provider (an
+    and lists them under the plugin-qualified name.
+
+    Auth is the run's own. ``prepare`` makes a fresh ``<run_dir>/.codex_home``
+    and logs the operator's key into it (``OPENAI_API_KEY`` in the launcher's
+    environment or ``brain.env``, or a file named by ``OPENAI_API_KEY_FILE``);
+    ``launch`` points ``CODEX_HOME`` at it; ``finish`` deletes the stored key
+    and reads back from Codex's own rollout which model, effort, approval and
+    sandbox were in force. An operator who sets ``brain.env.CODEX_HOME``
+    explicitly supplies a home with its own login instead (recorded as auth
+    "home"): then that account's managed requirements apply, and a ChatGPT
+    plan rejects API-only models (author's run, 2026-11-06).
+
+    Codex enforces no turn or budget cap of its own; walltime and tokens are
+    the launcher's on every brain. A custom model provider (an
     OpenAI-compatible endpoint) is passed through ``brain.extra_args`` as
-    ``-c model_provider=<id>`` against the host's config — unverified route,
-    AGENT_PLAN §16.8."""
+    ``-c model_provider=<id>`` — unverified route, AGENT_PLAN §16.8."""
 
     host = "codex"
 
     def __init__(self, bundle: Bundle):
         super().__init__(bundle)
         self.plugin_dir, self._manifest = _plugin_dir(bundle)
+        env = bundle.brain.env
+        self.codex_home_override = env.get("CODEX_HOME")
+        self._key_source = None
+        if env.get(CODEX_KEY_VAR) or os.environ.get(CODEX_KEY_VAR):
+            self._key_source = CODEX_KEY_VAR
+        elif env.get(CODEX_KEY_FILE_VAR) or os.environ.get(CODEX_KEY_FILE_VAR):
+            self._key_source = CODEX_KEY_FILE_VAR
+        self.auth = "home" if self.codex_home_override else ("apikey" if self._key_source else None)
+
+    def _key(self) -> str:
+        env = self.bundle.brain.env
+        if self._key_source == CODEX_KEY_VAR:
+            return (env.get(CODEX_KEY_VAR) or os.environ.get(CODEX_KEY_VAR) or "").strip()
+        path = env.get(CODEX_KEY_FILE_VAR) or os.environ.get(CODEX_KEY_FILE_VAR) or ""
+        try:
+            return Path(path).expanduser().read_text().strip()
+        except OSError as e:
+            raise BundleError(f"{CODEX_KEY_FILE_VAR}={path}: {e}") from None
+
+    def codex_home(self, run_dir: Path) -> Path:
+        return Path(self.codex_home_override).expanduser() if self.codex_home_override \
+            else run_dir / CODEX_HOME_DIR
 
     def plugin_version(self) -> str | None:
         return self._manifest.get("version")
@@ -251,10 +344,25 @@ class CodexBrain(Brain):
         return f"${self.skill_name()} {name}"
 
     def preflight(self) -> list[str]:
-        return _binary("codex") + _model_stated(self.bundle, "GPT-5.6 at medium or higher")
+        out = _binary("codex") + _model_stated(self.bundle, "GPT-5.6 at medium or higher")
+        if self.auth is None:
+            out.append(
+                f"codex runs under a fresh CODEX_HOME in the run folder, so no login of the "
+                f"launching user applies: supply the key as {CODEX_KEY_VAR} (or a file path in "
+                f"{CODEX_KEY_FILE_VAR}) in the environment or brain.env, or set brain.env.CODEX_HOME "
+                "to a home that holds a login"
+            )
+        return out
 
     def cautions(self) -> list[str]:
         out = _exemplar_caution(self.bundle, self.plugin_dir)
+        if self.auth == "apikey":
+            out.append(f"codex auth: the key is stored in {CODEX_HOME_DIR}/auth.json for the run by "
+                       "`codex login --with-api-key` and removed when the launcher finishes — a "
+                       "launcher killed from outside leaves it there")
+        elif self.auth == "home":
+            out.append(f"codex auth: brain.env.CODEX_HOME={self.codex_home_override} — that login's "
+                       "managed requirements apply, and a ChatGPT plan rejects API-only models")
         caps = self.bundle.caps
         unenforced = [n for n, v in (("max_turns", caps.max_turns), ("budget_usd", caps.budget_usd)) if v]
         if unenforced:
@@ -275,6 +383,19 @@ class CodexBrain(Brain):
                 link = skills / d.name
                 if not link.exists():
                     link.symlink_to(d, target_is_directory=True)
+        if self.auth == "apikey":
+            home = self.codex_home(run_dir)
+            home.mkdir(parents=True, exist_ok=True)
+            if not (home / "auth.json").is_file():
+                codex_login_with_key(home, self._key())
+
+    def finish(self, run_dir: Path) -> dict:
+        home = self.codex_home(run_dir)
+        facts = codex_reported_settings(home)
+        if self.auth == "apikey":
+            for name in ("auth.json", "auth.json.lock", "auth.lock"):
+                (home / name).unlink(missing_ok=True)
+        return facts
 
     def launch(self, prompt: str, run_dir: Path, base_env: dict[str, str]) -> Launch:
         argv = [
@@ -291,6 +412,7 @@ class CodexBrain(Brain):
         argv.append(prompt)
         env = dict(base_env)
         env.update(self.bundle.brain.env)
+        env["CODEX_HOME"] = str(self.codex_home(run_dir))
         return Launch(argv=argv, env=env, cwd=run_dir)
 
     def parse(self, line: str, t: float) -> list[dict]:
@@ -304,6 +426,8 @@ class CodexBrain(Brain):
             "tools_denied_enforced": False,
             "plugin_dir": str(self.plugin_dir), "plugin_version": self.plugin_version(),
             "skill": self.skill_name(),
+            "auth": self.auth,  # apikey: the run's own fresh home | home: brain.env.CODEX_HOME
+            "codex_home": self.codex_home_override or CODEX_HOME_DIR,
         }
 
 

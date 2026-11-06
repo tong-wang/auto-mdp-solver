@@ -398,10 +398,14 @@ def run_bundle(
                     return "cache_read_tokens"
             return None
 
-        exec_result = backend_cls().execute(
-            launch, walltime_s=bundle.caps.walltime_s, on_line=on_line,
-            stdout_path=run_dir / TRANSCRIPT, stderr_path=run_dir / STDERR,
-        )
+        try:
+            exec_result = backend_cls().execute(
+                launch, walltime_s=bundle.caps.walltime_s, on_line=on_line,
+                stdout_path=run_dir / TRANSCRIPT, stderr_path=run_dir / STDERR,
+            )
+        finally:
+            # whatever happened: a stored credential must not outlive the run
+            reported = brain.finish(run_dir) or {}
 
     code, reason = classify(run_dir, bundle, exec_result, events)
     results = [e for e in events if e.get("kind") == "result"]
@@ -421,15 +425,24 @@ def run_bundle(
     else:
         est = estimate_cost_usd(tokens, bundle.brain.rates)
         cost, cost_source = est, ("rates" if est is not None else "none")
+    model_reported = reported.get("model_reported") or (inits[0].get("model") if inits else None)
+    effort_reported = reported.get("effort_reported")
+    if model_reported and reported.get("model_reported") and bundle.brain.model \
+            and model_reported != bundle.brain.model:
+        warnings.append(f"model not applied: {bundle.brain.model} requested, the host ran {model_reported}")
+    if effort_reported and bundle.brain.effort and effort_reported != bundle.brain.effort:
+        warnings.append(f"effort not applied: {bundle.brain.effort} requested, the host ran {effort_reported}")
     manifest.update({
         "warnings": warnings,
+        "effort_reported": effort_reported,  # from the host's own record (codex rollout); None = unknown
+        "host_settings": {k: v for k, v in reported.items() if k not in ("model_reported", "effort_reported")} or None,
         "cost_source": cost_source,  # host | rates (brain.rates estimate) | none (killed, no rates)
         "ended": _now(), "status": STATUS_OF[code], "exit_code": code,
         "reason": reason, "elapsed_s": round(exec_result.elapsed_s, 1),
         "brain_returncode": exec_result.returncode,
         "stopped_by": exec_result.stopped_by,
         "session_id": (inits[0].get("session_id") if inits else None),
-        "model_reported": (inits[0].get("model") if inits else None),
+        "model_reported": model_reported,
         "network_calls": sum(1 for e in events if e.get("network") and not e.get("web")),
         "web_calls": sum(1 for e in events if e.get("web")),
         "web_in_solve": sum(1 for e in events if e.get("web") and e.get("stage") in WEB_FORBIDDEN),
