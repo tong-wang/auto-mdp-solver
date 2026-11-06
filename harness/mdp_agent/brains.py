@@ -258,8 +258,11 @@ class CodexBrain(Brain):
         caps = self.bundle.caps
         unenforced = [n for n, v in (("max_turns", caps.max_turns), ("budget_usd", caps.budget_usd)) if v]
         if unenforced:
-            out.append("codex enforces no " + " or ".join(unenforced) + " of its own — only "
-                       "walltime, tokens and cache_read_tokens bind this run")
+            out.append("codex enforces no " + " or ".join(unenforced) + " of its own")
+        if caps.tokens or caps.cache_read_tokens:
+            out.append("codex reports usage only when the turn completes, so the tokens / "
+                       "cache_read_tokens caps act after the fact on codex — walltime is the "
+                       "only live cap (first codex smoke run, 2026-11-06)")
         if self.bundle.brain.tools_denied:
             out.append("codex has no per-tool deny flag: tools_denied is recorded, not enforced")
         return out

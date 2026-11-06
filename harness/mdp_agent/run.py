@@ -381,7 +381,9 @@ def run_bundle(
                     progress["network_calls"] = progress.get("network_calls", 0) + 1
                     warnings.append(f"network: {ev.get('name')} {ev.get('command') or ev.get('summary')}"[:300])
                 elif ev["kind"] == "note":
-                    warnings.append(f"{ev.get('note')}: {ev.get('detail')}")
+                    text = f"{ev.get('note')}: {ev.get('detail')}"
+                    if text not in warnings:  # codex emits its config warnings twice
+                        warnings.append(text)
                 elif ev["kind"] == "usage":
                     progress["last_call"] = {k: ev.get(k) for k in
                                              ("input", "output", "cache_read", "cache_create")}

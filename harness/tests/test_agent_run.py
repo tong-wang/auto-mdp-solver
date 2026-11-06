@@ -112,6 +112,12 @@ FAKE_BRAIN = textwrap.dedent('''
         assistant([{"type": "tool_use", "id": "t3", "name": "Bash",
                     "input": {"command": "python -m mdp_stage %s --for package" % name}}])
         result()
+    elif mode == "codex_notes":
+        emit({"type": "thread.started", "thread_id": "th-2"})
+        for _ in range(2):
+            emit({"type": "item.completed", "item": {"id": "e", "type": "error", "message": "cfg warning"}})
+        emit({"type": "turn.completed", "usage": {"input_tokens": 1, "cached_input_tokens": 0,
+              "cache_write_input_tokens": 0, "output_tokens": 1, "reasoning_output_tokens": 0}})
     elif mode == "codex":
         # the Codex exec --json shape, as captured 2026-11-06
         emit({"type": "thread.started", "thread_id": "th-1"})
@@ -511,14 +517,25 @@ def test_codex_brain_links_skills_and_composes_argv(bundle_dir, plugin_dir, tmp_
     assert brain.invocation("tiny") == "$auto-mdp-solver:mdp-solver tiny"
     prompt = run_mod.compose_prompt(b, brain.skill_name(), brain.invocation("tiny"))
     assert prompt.splitlines()[0] == "$auto-mdp-solver:mdp-solver tiny"
-    b.caps.budget_usd = 5.0
+    b.caps.budget_usd, b.caps.tokens = 5.0, 100
     cautions = brain.cautions()
     assert any("enforces no budget_usd" in c for c in cautions)
     assert any("not enforced" in c for c in cautions)
+    assert any("act after the fact" in c for c in cautions)
     assert a[a.index("-C") + 1] == str(run_dir) and a[a.index("-m") + 1] == "gpt-x"
     assert a[-3:] == ["-c", "model_provider=deepseek", "PROMPT"]
     assert a[a.index("-m") + 2:a.index("-m") + 4] == ["-c", 'model_reasoning_effort="high"']
     assert not brain.enforces_turns and not brain.enforces_budget
+
+
+def test_identical_host_notes_are_recorded_once(bundle_dir, tmp_path):
+    job = json.loads((bundle_dir / "job.json").read_text())
+    job["brain"]["argv"][-1] = "codex_notes"
+    job["brain"]["stream"] = "codex"
+    (bundle_dir / "job.json").write_text(json.dumps(job))
+    _, run_dir = _run(load_bundle(bundle_dir), tmp_path / "runs")
+    notes = [w for w in _manifest(run_dir)["warnings"] if w.startswith("host_error")]
+    assert notes == ["host_error: cfg warning"]
 
 
 def test_exemplar_bundle_is_a_recorded_caution(bundle_dir, plugin_dir, tmp_path, monkeypatch):
