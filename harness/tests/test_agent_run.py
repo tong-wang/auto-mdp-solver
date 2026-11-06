@@ -606,24 +606,35 @@ def test_codex_finish_removes_the_key_and_reads_the_rollout(bundle_dir, plugin_d
     # the rollout codex writes (0.167.0 shape, as captured from the smoke run)
     sess = home / "sessions" / "2026" / "11" / "06"
     sess.mkdir(parents=True)
-    (sess / "rollout-x.jsonl").write_text("\n".join([
-        json.dumps({"type": "session_meta", "payload": {"id": "th"}}),
-        json.dumps({"type": "turn_context", "payload": {
-            "model": "gpt-x", "effort": "medium", "approval_policy": "never",
-            "sandbox_policy": {"type": "danger-full-access"}}}),
-    ]) + "\n")
-    facts = brain.finish(run_dir)
+
+    def rollout(thread, effort):
+        (sess / f"rollout-2026-11-06T18-01-42-{thread}.jsonl").write_text("\n".join([
+            json.dumps({"type": "session_meta", "payload": {"id": thread}}),
+            json.dumps({"type": "turn_context", "payload": {
+                "model": "gpt-x", "effort": effort, "approval_policy": "never",
+                "sandbox_policy": {"type": "danger-full-access"}}}),
+        ]) + "\n")
+
+    rollout("th-old", "low")      # an older session in a shared (operator) home
+    rollout("th-this", "medium")  # this run's, named by its thread id
+    facts = brain.finish(run_dir, "th-this")
     assert facts["model_reported"] == "gpt-x" and facts["effort_reported"] == "medium"
     assert facts["approval_policy"] == "never" and facts["sandbox_policy"] == "danger-full-access"
-    assert facts["rollout"].startswith(".codex_home/sessions/")
+    assert facts["rollout"].endswith("th-this.jsonl")
+    assert brain.finish(run_dir, "th-old")["effort_reported"] == "low"
+    assert brain.finish(run_dir, "th-none") == {}  # no guess from another session's record
+    # without an id: the newest file
+    import os, time
+    os.utime(sess / "rollout-2026-11-06T18-01-42-th-old.jsonl", (time.time() + 100, time.time() + 100))
+    assert brain.finish(run_dir)["effort_reported"] == "low"
 
 
 def test_manifest_records_what_the_host_says_it_ran(bundle_dir, tmp_path):
     from mdp_agent.brains import CommandBrain
 
     class Reporting(CommandBrain):
-        def finish(self, run_dir):
-            (run_dir / "finished").write_text("")
+        def finish(self, run_dir, session_id=None):
+            (run_dir / "finished").write_text(session_id or "")
             return {"model_reported": "fake-model", "effort_reported": "low", "sandbox_policy": "none"}
 
     job = json.loads((bundle_dir / "job.json").read_text())
@@ -633,7 +644,7 @@ def test_manifest_records_what_the_host_says_it_ran(bundle_dir, tmp_path):
     b = load_bundle(bundle_dir)
     _, run_dir = _run(b, tmp_path / "runs", brain=Reporting(b))
     m = _manifest(run_dir)
-    assert (run_dir / "finished").exists()
+    assert (run_dir / "finished").read_text() == m["session_id"] != ""  # the host's id reaches finish
     assert m["model_reported"] == "fake-model" and m["effort_reported"] == "low"
     assert m["host_settings"] == {"sandbox_policy": "none"}
     assert [w for w in m["warnings"] if w.startswith("effort not applied")] == \

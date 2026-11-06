@@ -81,10 +81,12 @@ class Brain:
     def prepare(self, run_dir: Path) -> None:
         """Host-specific setup inside the run folder, before launch."""
 
-    def finish(self, run_dir: Path) -> dict:
+    def finish(self, run_dir: Path, session_id: str | None = None) -> dict:
         """After the brain exits (however): remove what must not outlive the
         run, and return what the host's own records say about it
-        (``model_reported``, ``effort_reported``, …) for the manifest."""
+        (``model_reported``, ``effort_reported``, …) for the manifest.
+        ``session_id`` is the host's id for this run from its init event,
+        so the readback can pick this run's record out of a shared home."""
         return {}
 
     def launch(self, prompt: str, run_dir: Path, base_env: dict[str, str]) -> Launch:
@@ -256,15 +258,23 @@ def codex_login_with_key(home: Path, key: str) -> None:
         raise BundleError(f"codex login --with-api-key failed ({r.returncode}): {err[:500]}")
 
 
-def codex_reported_settings(home: Path) -> dict:
+def codex_reported_settings(home: Path, session_id: str | None = None) -> dict:
     """What Codex itself recorded for the run: the first ``turn_context`` of
     the rollout it wrote under ``home/sessions/`` carries the model, effort,
     approval and sandbox policies actually in force (0.167.0 shape:
     ``{"type": "turn_context", "payload": {"model", "effort",
-    "approval_policy", "sandbox_policy": {"type"}}}``). Empty when the
-    rollout is absent — the readback is evidence, never a guess."""
+    "approval_policy", "sandbox_policy": {"type"}}}``). The rollout is
+    ``rollout-<stamp>-<thread_id>.jsonl``, so this run's is the one named
+    by its ``thread.started`` id; an operator home holds other sessions
+    too, and without the id the newest file is taken. Empty when no
+    rollout is found — the readback is evidence, never a guess."""
     out: dict = {}
-    for rollout in sorted((home / "sessions").rglob("rollout-*.jsonl")) if (home / "sessions").is_dir() else []:
+    sessions = home / "sessions"
+    rollouts = sorted(sessions.rglob("rollout-*.jsonl"), key=lambda p: p.stat().st_mtime,
+                      reverse=True) if sessions.is_dir() else []
+    if session_id:
+        rollouts = [p for p in rollouts if session_id in p.name]
+    for rollout in rollouts:
         try:
             with open(rollout) as fh:
                 for line in fh:
@@ -278,7 +288,7 @@ def codex_reported_settings(home: Path) -> dict:
                     out = {"model_reported": pl.get("model"), "effort_reported": pl.get("effort"),
                            "approval_policy": pl.get("approval_policy"),
                            "sandbox_policy": (sb.get("type") if isinstance(sb, dict) else sb),
-                           "rollout": str(rollout.relative_to(home.parent))}
+                           "rollout": str(rollout)}
                     return out
         except (OSError, ValueError):
             continue
@@ -389,9 +399,9 @@ class CodexBrain(Brain):
             if not (home / "auth.json").is_file():
                 codex_login_with_key(home, self._key())
 
-    def finish(self, run_dir: Path) -> dict:
+    def finish(self, run_dir: Path, session_id: str | None = None) -> dict:
         home = self.codex_home(run_dir)
-        facts = codex_reported_settings(home)
+        facts = codex_reported_settings(home, session_id)
         if self.auth == "apikey":
             for name in ("auth.json", "auth.json.lock", "auth.lock"):
                 (home / name).unlink(missing_ok=True)

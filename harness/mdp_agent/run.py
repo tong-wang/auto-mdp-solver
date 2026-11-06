@@ -405,7 +405,8 @@ def run_bundle(
             )
         finally:
             # whatever happened: a stored credential must not outlive the run
-            reported = brain.finish(run_dir) or {}
+            first_init = next((e for e in events if e.get("kind") == "init"), None)
+            reported = brain.finish(run_dir, first_init.get("session_id") if first_init else None) or {}
 
     code, reason = classify(run_dir, bundle, exec_result, events)
     results = [e for e in events if e.get("kind") == "result"]
