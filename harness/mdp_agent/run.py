@@ -160,8 +160,10 @@ def _training_clause(bundle: Bundle) -> str:
     """How to launch a training run on this host so a tool time limit cannot
     kill it. Claude Code's background Bash has a short default limit (the
     lean secretary run lost three runs at ten minutes and relaunched them
-    with an explicit two-hour timeout); a Codex shell command trained to
-    completion in the foreground (secretary, 2 M steps)."""
+    with an explicit two-hour timeout; the first run under this paragraph
+    waited in one turn with ~580 s `until` loops, 17.5 M cache reads against
+    27.7 M); a Codex shell command trained to completion in the foreground
+    (secretary, 2 M steps)."""
     cap = bundle.caps.compute_preapproved_s or bundle.caps.walltime_s
     limit = format_duration(cap)
     if bundle.brain.host == "claude":
@@ -169,8 +171,10 @@ def _training_clause(bundle: Bundle) -> str:
             "Launch every training run with `Bash` as `run_in_background: true` "
             f"and an explicit `timeout` of at least {limit} ({int(cap * 1000):,} ms, "
             "the pre-approved compute): the default background limit is ten "
-            "minutes, and a run it kills is never scored. Watch it with "
-            "`Monitor` whose command prints only on completion or error."
+            "minutes, and a run it kills is never scored. Wait for it with a "
+            "blocking `until … sleep` loop in a foreground `Bash` call (each "
+            "under its own ten-minute limit, re-issued), or a `Monitor` whose "
+            "command prints only on completion or error."
         )
     if bundle.brain.host == "codex":
         return (

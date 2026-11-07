@@ -1113,10 +1113,14 @@ def test_host_total_sums_every_result_event_and_turn_ends_are_counted(bundle_dir
         "time ($P s_ppo_train.py --total_timesteps 40960 --outdir scratch/speed > /tmp/speed.log 2>&1)",
         "nohup setsid $P s_ppo_train.py -s standard --seed 42 >> a.log 2>&1 &",
         "rg -n 'x' /opt/inv_single_ppo_train.py | sed -n '1,160p'",
+        # the baseline run's three L1 seeds: one loop, counted once
+        "for s in 1 2 3; do $P s_ppo_train.py --seed $s > scratch/train_L1_s$s.log 2>&1 & done\nwait",
+        "if [ -f x ]; then timeout 60 $P s_ppo_train.py --seed 9 > z.log; fi",
     )]
     assert training_launches(evs) == ["s_ppo_train.py -s standard --seed 42", "s_ppo_train.py -s standard --seed 43",
                                       "s_ppo_train.py --total_timesteps 40960 --outdir scratch/speed",
-                                      "s_ppo_train.py -s standard --seed 42"]
+                                      "s_ppo_train.py -s standard --seed 42",
+                                      "s_ppo_train.py --seed $s", "s_ppo_train.py --seed 9"]
     assert relaunch_count(evs) == 1
 
 
@@ -1126,7 +1130,7 @@ def test_prompt_names_the_training_mechanism_and_limit_per_host(bundle_dir):
     b.brain.host = "claude"
     prompt = run_mod.compose_prompt(b, "s")
     assert "run_in_background: true" in prompt and "7,200,000 ms" in prompt and "at least 2h" in prompt
-    assert "ten minutes" in prompt and "do not end your turn" in prompt
+    assert "ten minutes" in prompt and "do not end your turn" in prompt and "until" in prompt
     assert "background job of the host" not in prompt
     b.brain.host = "codex"
     prompt = run_mod.compose_prompt(b, "s")

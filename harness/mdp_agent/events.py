@@ -40,7 +40,9 @@ _NET_INSTALLERS = {"pip", "pip3", "pipx", "uv", "npm", "npx", "pnpm", "yarn", "c
                    "apt", "apt-get", "yum", "dnf", "brew", "cargo", "go"}
 _NET_VERBS = {"install", "download", "add", "get", "sync", "update", "upgrade"}
 _WRAPPERS = {"sudo", "nohup", "setsid", "time", "exec", "command", "env", "nice", "ionice",
-             "stdbuf", "caffeinate", "timeout", "builtin"}
+             "stdbuf", "caffeinate", "timeout", "builtin",
+             # shell keywords that precede a command inside a loop or a branch
+             "do", "then", "else", "elif", "if", "while", "until", "{", "!"}
 _ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)(?P<tag>[A-Za-z_][A-Za-z0-9_]*)\1")
 _SEGMENT = re.compile(r"\n|;|&&|\|\||\||&|\$\(|`|\(|\)")
@@ -143,7 +145,9 @@ def training_launches(events: list[dict]) -> list[str]:
     calls, as its normalized command (program and arguments, without the
     wrappers and redirections around it): the list the relaunch count
     reads. A script launched twice with the same arguments — after a host
-    time limit killed it, or after a fix — appears twice."""
+    time limit killed it, or after a fix — appears twice; a shell loop that
+    launches several seeds (``for s in 1 2 3; do … --seed $s … & done``)
+    appears once, with the variable unexpanded."""
     launches = []
     for ev in events:
         if ev.get("kind") not in ("tool_call", "gate") or "command" not in ev:
