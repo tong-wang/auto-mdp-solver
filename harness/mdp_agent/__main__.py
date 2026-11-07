@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from mdp_agent.bundle import BundleError, load_bundle
-from mdp_agent.run import EXIT_BUNDLE, STATUS_OF, compose_prompt, preflight, run_bundle
+from mdp_agent.run import EXIT_BUNDLE, STATUS_OF, compose_prompt, launcher_cautions, preflight, run_bundle
 
 
 def _load(path: str):
@@ -40,7 +40,7 @@ def cmd_check(args) -> int:
     python = args.python or os.environ.get("MDP_SOLVER_PYTHON") or sys.executable
     problems = preflight(bundle, brain, python)
     print(f"preflight ({python}): " + ("OK" if not problems else "; ".join(problems)))
-    for c in brain.cautions():
+    for c in launcher_cautions() + brain.cautions():
         print(f"caution: {c}")
     print("argv: " + " ".join(
         "<prompt>" if a == prompt else shlex.quote(a) for a in launch.argv

@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -29,6 +30,7 @@ from mdp_agent.events import (
     events_from_claude_line, events_from_codex_line, gate_from_command, total_tokens,
 )
 from mdp_agent.report import COLUMNS, row_for, tsv
+from mdp_agent.run import in_container as _real_in_container  # bound before the autouse patch
 from mdp_agent.__main__ import main as cli_main
 
 FAKE_BRAIN = textwrap.dedent('''
@@ -186,6 +188,13 @@ def _set_mode(bundle_dir, mode, **caps):
     job["caps"].update(caps)
     (bundle_dir / "job.json").write_text(json.dumps(job))
     return load_bundle(bundle_dir)
+
+
+@pytest.fixture(autouse=True)
+def _inside_a_container(monkeypatch):
+    """The suite's verdicts must not depend on where pytest runs: every test
+    sees a containerized launcher unless it says otherwise."""
+    monkeypatch.setattr(run_mod, "in_container", lambda: (True, "test"))
 
 
 def _run(b, out, **kw):
@@ -719,6 +728,42 @@ def test_context_knobs_are_parsed_passed_and_recorded(bundle_dir, plugin_dir, tm
     assert cache_read_profile(evs) == {"calls": 3, "first": 100, "last": 300, "max": 300, "mean": 200, "slope": 100.0}
     assert cache_read_profile([evs[0]])["slope"] is None
     assert cache_read_profile([])["calls"] == 0
+
+
+def test_a_run_outside_a_container_is_recorded_as_such(bundle_dir, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(run_mod, "in_container", lambda: (False, "no container marker"))
+    b = _set_mode(bundle_dir, "clean")
+    _, run_dir = _run(b, tmp_path / "runs")
+    m = _manifest(run_dir)
+    assert m["containerized"] == {"inside": False, "evidence": "no container marker"}
+    assert m["warnings"][0].startswith("not in a container") and "env/" in m["warnings"][0]
+    assert row_for(run_dir)["containerized"] is False and "containerized" in COLUMNS
+    # check says it too, before anything is launched
+    assert cli_main(["check", str(bundle_dir)]) == 0
+    assert "caution: not in a container" in capsys.readouterr().out
+    # inside one: a fact in the manifest, no warning
+    monkeypatch.setattr(run_mod, "in_container", lambda: (True, "/.dockerenv"))
+    _, run_dir = _run(b, tmp_path / "runs")
+    m = _manifest(run_dir)
+    assert m["containerized"] == {"inside": True, "evidence": "/.dockerenv"}
+    assert not any(w.startswith("not in a container") for w in m["warnings"])
+    assert row_for(run_dir)["containerized"] is True
+
+
+def test_container_markers(monkeypatch, tmp_path):
+    for var in ("container", "APPTAINER_CONTAINER", "SINGULARITY_CONTAINER"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("container", "podman")
+    assert _real_in_container() == (True, "$container")
+    monkeypatch.delenv("container")
+    real_exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda self: str(self) == "/.dockerenv" or real_exists(self))
+    assert _real_in_container() == (True, "/.dockerenv")
+    monkeypatch.setattr(Path, "exists", lambda self: False)
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: "0::/system.slice/docker-abc.scope\n")
+    assert _real_in_container() == (True, "/proc/1/cgroup: docker")
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: "0::/init.scope\n")
+    assert _real_in_container() == (False, "no container marker")
 
 
 def test_identical_host_notes_are_recorded_once(bundle_dir, tmp_path):

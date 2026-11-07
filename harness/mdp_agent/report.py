@@ -16,7 +16,7 @@ from mdp_agent.run import EVENTS, MANIFEST, STALL_JSON, WEB_FORBIDDEN
 OPS = ("build", "solve", "escalate", "interpret", "package")
 
 COLUMNS = [
-    "run_id", "name", "variant", "host", "model", "plugin_version", "status",
+    "run_id", "name", "variant", "host", "model", "plugin_version", "containerized", "status",
     "exit_code", "reason", "wall_s", "turns", "tool_calls", "shell_calls",
     "gate_calls", "failed_tool_calls", "network_calls", "web_calls", "web_in_solve",
     *[f"t_{op}" for op in OPS],
@@ -98,6 +98,7 @@ def row_for(run_dir: str | Path) -> dict:
         "variant": manifest.get("variant"), "host": brain.get("host"),
         "model": manifest.get("model_reported") or brain.get("model"),
         "plugin_version": brain.get("plugin_version"),
+        "containerized": (manifest.get("containerized") or {}).get("inside"),
         "status": manifest.get("status"), "exit_code": manifest.get("exit_code"),
         "reason": manifest.get("reason"), "wall_s": manifest.get("elapsed_s"),
         "turns": manifest.get("num_turns") or (results[-1].get("num_turns") if results else None),

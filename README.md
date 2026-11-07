@@ -161,8 +161,10 @@ host session under caps you set — wall time, a pre-approved training
 length, a token budget, an escalation budget — and exits with a code a
 scheduler can read: complete, stalled on a question, capped, failed. Freeze
 the four files the interview produced (the IR, its sign-off, the
-restatement, a draft run plan) into a bundle, and on any machine with the
-harness, the plugin and your own model login:
+restatement, a draft run plan) into a bundle, and run it inside a
+container built from the reference image in [`env/`](env/) — the launcher
+bypasses the host's permission prompts, so the container is the sandbox —
+with the harness, the plugin and your own model login:
 
 ```bash
 pip install "auto-mdp-solver[domain]"

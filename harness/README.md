@@ -151,7 +151,8 @@ published heuristic — is allowed and logged.
 
 ### What the host must provide
 
-`mdp-agent check` tests the first five; the rest a person arranges.
+`mdp-agent check` tests the first five and reports the sixth; the rest a
+person arranges.
 
 - Python 3.12 or newer with `auto-mdp-solver[domain]` installed — or pass
   `--python`, or set `$MDP_SOLVER_PYTHON`; the brain is told to use that
@@ -165,12 +166,16 @@ published heuristic — is allowed and logged.
   unattended run needs that bypass.
 - Network to the model API, and nothing else is needed: the pipeline's
   packages are installed ahead of time.
-- Isolation. The launcher bypasses the host's permission prompts, because
-  nobody is there to answer them; the container (or VM, or job) the run
-  sits in is the sandbox. Do not run a bundle you did not write on a
-  machine holding credentials you care about: the bundle's files reach the
-  model's context, and a crafted one could direct the brain to misuse the
-  key the run was given.
+- **A container.** The launcher bypasses the host's permission prompts,
+  because nobody is there to answer them, so the container the run sits in
+  is its sandbox — one bundle, one operator, one credential, built from
+  the reference image in the repository's `env/` folder. A run outside one
+  is the bundle author's own-machine case and nothing else: the bundle's
+  files reach the model's context, and a crafted bundle could direct the
+  brain to misuse the key the run was given. The launcher detects where it
+  runs; outside a container, `check` prints a caution, every manifest
+  records it under `containerized`, and the report carries the column, so
+  an evidence row shows where it was made.
 - Cores and memory for the training the run plan asks for; `caps.cores`
   tells the brain what it has.
 

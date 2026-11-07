@@ -100,6 +100,39 @@ def probe_interpreter(python: str, *, need_domain: bool = True) -> dict:
         return {"error": f"unreadable probe output: {r.stdout[-200:]!r}"}
 
 
+def in_container() -> tuple[bool, str]:
+    """Whether this process runs inside a container, and the marker that
+    says so. The launcher bypasses the hosts' permission prompts, so the
+    container is the run's sandbox: a run outside one is the bundle
+    author's own-machine case, recorded as such in every manifest."""
+    for var in ("container", "APPTAINER_CONTAINER", "SINGULARITY_CONTAINER"):
+        if os.environ.get(var):
+            return True, f"${var}"
+    for marker in ("/.dockerenv", "/run/.containerenv", "/.singularity.d"):
+        if Path(marker).exists():
+            return True, marker
+    try:
+        cg = Path("/proc/1/cgroup").read_text()
+    except OSError:
+        cg = ""
+    for word in ("docker", "containerd", "kubepods", "podman", "lxc"):
+        if word in cg:
+            return True, f"/proc/1/cgroup: {word}"
+    return False, "no container marker"
+
+
+def launcher_cautions() -> list[str]:
+    """What the launcher itself knows about where it runs; recorded under
+    the manifest's warnings beside the brain's cautions."""
+    inside, evidence = in_container()
+    if inside:
+        return []
+    return [f"not in a container ({evidence}): the run has the host's permission prompts "
+            "bypassed on this machine, with its credentials in reach — the author's "
+            "own-machine case; anything meant as evidence, or any bundle you did not "
+            "write, runs in the reference image (env/)"]
+
+
 def preflight(bundle: Bundle, brain: Brain, python: str) -> list[str]:
     """Everything that would make the launch meaningless. Empty = go."""
     problems = list(brain.preflight())
@@ -323,7 +356,9 @@ def run_bundle(
         "backend": backend, "caps": bundle.caps.as_dict(), "context": bundle.context.as_dict(),
         "interpreter": python, "host": platform.node(),
         "started": _now(), "ended": None, "status": "running",
-        "exit_code": None, "reason": None, "warnings": list(brain.cautions()),
+        "exit_code": None, "reason": None,
+        "warnings": launcher_cautions() + list(brain.cautions()),
+        "containerized": dict(zip(("inside", "evidence"), in_container())),
     }
     _write_json(run_dir / MANIFEST, manifest)
 
@@ -336,7 +371,7 @@ def run_bundle(
     events: list[dict] = []
     tokens_cap = bundle.caps.tokens
     cache_cap = bundle.caps.cache_read_tokens
-    warnings: list[str] = list(brain.cautions())
+    warnings: list[str] = launcher_cautions() + list(brain.cautions())
     stage = ["pre-build"]  # the op whose entry gate ran last: what a web call falls in
     progress = {"status": "running", "t": 0.0, "events": 0, "gates": [],
                 "last": None, "tokens": {}, "last_call": None, "warnings": warnings}
