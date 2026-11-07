@@ -10,14 +10,14 @@ import json
 from pathlib import Path
 
 from mdp_agent.bundle import STALL_FILE
-from mdp_agent.events import cache_read_profile
+from mdp_agent.events import cache_read_profile, relaunch_count
 from mdp_agent.run import EVENTS, MANIFEST, STALL_JSON, WEB_FORBIDDEN
 
 OPS = ("build", "solve", "escalate", "interpret", "package")
 
 COLUMNS = [
-    "run_id", "name", "variant", "host", "model", "plugin_version", "containerized", "status",
-    "exit_code", "reason", "wall_s", "turns", "tool_calls", "shell_calls",
+    "run_id", "name", "variant", "host", "model", "effort_reported", "plugin_version", "containerized",
+    "status", "exit_code", "reason", "wall_s", "turns", "turn_ends", "relaunches", "tool_calls", "shell_calls",
     "gate_calls", "failed_tool_calls", "network_calls", "web_calls", "web_in_solve",
     *[f"t_{op}" for op in OPS],
     "tokens_fresh", "tokens_in", "tokens_out", "tokens_cache_read", "tokens_cache_create",
@@ -97,11 +97,14 @@ def row_for(run_dir: str | Path) -> dict:
         "run_id": manifest.get("run_id"), "name": name,
         "variant": manifest.get("variant"), "host": brain.get("host"),
         "model": manifest.get("model_reported") or brain.get("model"),
+        "effort_reported": manifest.get("effort_reported") or manifest.get("effort_source") or None,
         "plugin_version": brain.get("plugin_version"),
         "containerized": (manifest.get("containerized") or {}).get("inside"),
         "status": manifest.get("status"), "exit_code": manifest.get("exit_code"),
         "reason": manifest.get("reason"), "wall_s": manifest.get("elapsed_s"),
-        "turns": manifest.get("num_turns") or (results[-1].get("num_turns") if results else None),
+        "turns": manifest.get("num_turns") or (sum(int(r.get("num_turns") or 0) for r in results) or None),
+        "turn_ends": manifest.get("turn_ends", len(results)),
+        "relaunches": manifest.get("relaunches", relaunch_count(events)),
         "tool_calls": len(calls),
         "shell_calls": sum(1 for e in calls if "command" in e),
         "gate_calls": len(gates), "failed_tool_calls": failed,

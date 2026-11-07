@@ -31,12 +31,19 @@ import shlex
 ASK_TOOLS = {"AskUserQuestion"}
 SHELL_TOOLS = {"Bash"}
 WEB_TOOLS = {"WebSearch", "WebFetch"}
-# a shell command that reaches out: what the row's network_calls counts
-_NETWORK = re.compile(
-    r"\b(curl|wget|git\s+clone|git\s+fetch|git\s+pull|pip3?\s+install|uv\s+pip\s+install|"
-    r"npm\s+install|apt(-get)?\s+install|conda\s+install|ssh|scp|rsync)\b|https?://",
-    re.IGNORECASE,
-)
+# a shell command that reaches out: what the row's network_calls counts.
+# Matched on the command prefix of each shell segment, never on URL text
+# (a heredoc writing a README with a link in it is not a network call).
+_NET_PROGRAMS = {"curl", "wget", "ssh", "scp", "sftp", "rsync"}
+_NET_GIT = {"clone", "fetch", "pull", "push", "ls-remote", "submodule"}
+_NET_INSTALLERS = {"pip", "pip3", "pipx", "uv", "npm", "npx", "pnpm", "yarn", "conda", "mamba",
+                   "apt", "apt-get", "yum", "dnf", "brew", "cargo", "go"}
+_NET_VERBS = {"install", "download", "add", "get", "sync", "update", "upgrade"}
+_WRAPPERS = {"sudo", "nohup", "setsid", "time", "exec", "command", "env", "nice", "ionice",
+             "stdbuf", "caffeinate", "timeout", "builtin"}
+_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_HEREDOC = re.compile(r"<<-?\s*(['\"]?)(?P<tag>[A-Za-z_][A-Za-z0-9_]*)\1")
+_SEGMENT = re.compile(r"\n|;|&&|\|\||\||&|\$\(|`|\(|\)")
 _GATE = re.compile(r"-m\s+mdp_stage\s+(\S+)(?:.*?--for\s+(\w+))?")
 SNIPPET = 200
 
@@ -61,8 +68,110 @@ def _result_text(block: dict) -> str:
     return ""
 
 
+def strip_heredocs(command: str) -> str:
+    """The command with every here-document body removed: the body is file
+    content, not something the shell runs."""
+    lines = (command or "").split("\n")
+    out, i = [], 0
+    while i < len(lines):
+        line = lines[i]
+        tags = [m.group("tag") for m in _HEREDOC.finditer(line)]
+        out.append(line)
+        i += 1
+        for tag in tags:
+            while i < len(lines) and lines[i].strip() != tag:
+                i += 1
+            i += 1  # the terminator line itself
+    return "\n".join(out)
+
+
+def shell_segments(command: str) -> list[list[str]]:
+    """Each simple command in ``command`` as its words, with leading
+    variable assignments and wrappers (sudo, nohup, timeout N, …) dropped
+    so the first word is the program."""
+    segs = []
+    for raw in _SEGMENT.split(strip_heredocs(command)):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            words = shlex.split(raw, posix=True)
+        except ValueError:
+            words = raw.split()
+        while words:
+            w = words[0]
+            if _ASSIGN.match(w):
+                words = words[1:]
+            elif w in _WRAPPERS or w.rsplit("/", 1)[-1] in _WRAPPERS:
+                words = words[1:]
+                if w.rsplit("/", 1)[-1] in ("timeout", "nice", "ionice", "stdbuf") and words:
+                    # their own option/argument before the program
+                    while words and (words[0].startswith("-") or words[0][:1].isdigit()):
+                        words = words[1:]
+            else:
+                break
+        if words:
+            segs.append(words)
+    return segs
+
+
 def is_network_command(command: str) -> bool:
-    return bool(_NETWORK.search(command or ""))
+    """True when a segment's program reaches out — curl/wget/ssh/scp/rsync,
+    a git transfer, a package installer's fetching verb, or ``-m pip
+    install`` under any interpreter. URL text alone never matches."""
+    for words in shell_segments(command):
+        prog = words[0].rsplit("/", 1)[-1]
+        rest = words[1:]
+        if prog in _NET_PROGRAMS:
+            return True
+        if prog == "git" and any(w in _NET_GIT for w in rest[:3]):
+            return True
+        if prog in _NET_INSTALLERS and any(w in _NET_VERBS for w in rest[:2]):
+            return True
+        for i, w in enumerate(words[:-2]):
+            if w == "-m" and words[i + 1] in ("pip", "pip3", "uv") and words[i + 2] in _NET_VERBS:
+                return True
+    return False
+
+
+_TRAIN_SCRIPT = re.compile(r"(^|/)[A-Za-z0-9_]+_train\.py$")
+_REDIRECT = re.compile(r"^\d*[<>]")
+
+
+def training_launches(events: list[dict]) -> list[str]:
+    """Each launch of a ``{domain}_*_train.py`` script in the run's shell
+    calls, as its normalized command (program and arguments, without the
+    wrappers and redirections around it): the list the relaunch count
+    reads. A script launched twice with the same arguments — after a host
+    time limit killed it, or after a fix — appears twice."""
+    launches = []
+    for ev in events:
+        if ev.get("kind") not in ("tool_call", "gate") or "command" not in ev:
+            continue
+        for words in shell_segments(ev["command"]):
+            idx = next((i for i, w in enumerate(words) if _TRAIN_SCRIPT.search(w)), None)
+            if idx is None or idx > 2:
+                continue
+            if idx and any(not w.startswith(("-", "$")) and "python" not in w for w in words[:idx]):
+                continue  # the script is an argument of something else (rg, sed, cat)
+            # the word after a redirection operator is its file, not an argument
+            kept, skip = [], False
+            for w in words[idx:]:
+                if skip:
+                    skip = False
+                    continue
+                if _REDIRECT.match(w):
+                    skip = w in (">", ">>", "<", "2>", "&>", "1>") or w.endswith((">", "<"))
+                    continue
+                kept.append(w)
+            launches.append(" ".join(kept))
+    return launches
+
+
+def relaunch_count(events: list[dict]) -> int:
+    """Launches of a training command whose normalized form already ran."""
+    launches = training_launches(events)
+    return len(launches) - len(set(launches))
 
 
 STAGE_TABLE = "table"
@@ -312,27 +421,34 @@ def cache_read_profile(events: list[dict]) -> dict:
 
 
 def host_total_tokens(events: list[dict]) -> dict | None:
-    """The host's own session total from the result event (Claude: the
-    ``usage`` block; Codex: the turn's usage), in the same keys as
-    ``total_tokens`` — the authoritative figure for a run that ended on
-    its own, and the cross-check for the per-call sum."""
-    results = [e for e in events if e.get("kind") == "result"]
+    """The host's own session total, in the same keys as ``total_tokens``:
+    the authoritative figure for a run that ended on its own, and the
+    cross-check for the per-call sum. Summed over EVERY result event —
+    a Claude run that ends its turn to wait for a background job gets a
+    result event per turn, each carrying that turn's usage alone (the
+    lean secretary run: 22 of them; the last held 4.6 M of 27.9 M)."""
+    results = [e for e in events if e.get("kind") == "result" and e.get("usage")]
     if not results:
         return None
-    u = results[-1].get("usage") or {}
-    if not u:
-        return None
-    if "input_tokens" in u and "cache_read_input_tokens" in u:      # Claude
-        tot = {"input": int(u.get("input_tokens") or 0),
-               "output": int(u.get("output_tokens") or 0),
-               "cache_read": int(u.get("cache_read_input_tokens") or 0),
-               "cache_create": int(u.get("cache_creation_input_tokens") or 0)}
-    elif "input_tokens" in u:                                         # Codex
-        tot = {"input": int(u.get("input_tokens") or 0) - int(u.get("cached_input_tokens") or 0),
-               "output": int(u.get("output_tokens") or 0),
-               "cache_read": int(u.get("cached_input_tokens") or 0),
-               "cache_create": int(u.get("cache_write_input_tokens") or 0)}
-    else:
+    tot = {"input": 0, "output": 0, "cache_read": 0, "cache_create": 0}
+    seen = False
+    for r in results:
+        u = r.get("usage") or {}
+        if "input_tokens" in u and "cache_read_input_tokens" in u:      # Claude
+            part = {"input": u.get("input_tokens"), "output": u.get("output_tokens"),
+                    "cache_read": u.get("cache_read_input_tokens"),
+                    "cache_create": u.get("cache_creation_input_tokens")}
+        elif "input_tokens" in u:                                         # Codex
+            part = {"input": int(u.get("input_tokens") or 0) - int(u.get("cached_input_tokens") or 0),
+                    "output": u.get("output_tokens"),
+                    "cache_read": u.get("cached_input_tokens"),
+                    "cache_create": u.get("cache_write_input_tokens")}
+        else:
+            continue
+        seen = True
+        for k in tot:
+            tot[k] += int(part.get(k) or 0)
+    if not seen:
         return None
     tot["fresh"] = tot["input"] + tot["output"] + tot["cache_create"]
     tot["total"] = tot["fresh"] + tot["cache_read"]

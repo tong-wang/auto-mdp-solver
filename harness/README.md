@@ -147,7 +147,11 @@ person watching a queue reads), `brain.stderr`, `gate_final.txt`,
 call in the event log is tagged with the pipeline stage it fell in, so a
 web call during `mdp-solve` or later is counted as a protocol violation
 (`web_in_solve`), while one during `mdp-build` — a benchmark's source, a
-published heuristic — is allowed and logged.
+published heuristic — is allowed and logged. A shell command counts as a
+network call by what it runs (`curl`, `wget`, `ssh`, a `git` transfer, a
+package installer's fetch), never by a URL in the text it writes. Token
+totals come from the host's own result events, summed over every turn the
+run had, with the launcher's per-call sum beside them as the cross-check.
 
 ### What the host must provide
 
@@ -199,8 +203,24 @@ the host's auto-compaction window (`--autocompact` on Claude Code,
 `model_auto_compact_token_limit` on Codex) — a window the host compacts
 within at its own moments, not a compaction at the stage seams. The
 report's `cache_read_max / mean / slope` columns are how their effect is
-read; Codex reports usage once per turn, so its slope is empty. Both knobs
-await their first measured run.
+read; Codex reports usage once per turn, so its slope is empty.
+
+The first measured run of `lean_reading` moved the build-phase ramp by
+about 2 %: the brain was already reading only what it needed, and the ramp
+is the conversation itself. What that run paid for instead was waiting.
+A brain that ends its turn to wait for a training job is re-woken by every
+job notification, and each wake re-reads the whole conversation; a run
+launched under a host's default time limit is killed, never scored, and
+launched again. The prompt therefore names the mechanism and the limit
+for its host — on Claude Code, `run_in_background` with an explicit
+`timeout` of at least the pre-approved compute; on Codex, a foreground
+command or a detached `nohup setsid` job — and tells the brain to wait
+inside the turn with long blocking checks. Both failure modes are counted:
+`turn_ends` (the host's result events, one per wake) and `relaunches`
+(training commands run again with the same arguments) are in the manifest
+and the report, beside `effort_reported` — from the host's own record where
+it keeps one (Codex's rollout), else `not reported by host` (Claude Code's
+stream carries no effort field).
 
 Documentation, the per-domain spec, the frozen example domains and the test
 cases live in the repository. MIT license.

@@ -101,6 +101,28 @@ FAKE_BRAIN = textwrap.dedent('''
         assistant([{"type": "tool_use", "id": "w4", "name": "Bash",
                     "input": {"command": "python x.py"}}])
         result()
+    elif mode == "turns":
+        # a Claude run that ends its turn to wait for a background job: one
+        # result event per turn, each with that turn's usage and num_turns,
+        # cost cumulative; the training run is launched twice (killed, relaunched)
+        launch = "cd %s; OMP_NUM_THREADS=1 $MDP_SOLVER_PYTHON %s_ppo_train.py -s standard --seed 42 --tag L1 > scratch/l1.log 2>&1" % (name, name)
+        assistant([{"type": "tool_use", "id": "r1", "name": "Bash",
+                    "input": {"command": launch, "run_in_background": True}}],
+                  usage={"input_tokens": 5, "output_tokens": 15, "cache_read_input_tokens": 1000,
+                         "cache_creation_input_tokens": 2})
+        emit({"type": "result", "subtype": "success", "is_error": False, "num_turns": 7,
+              "total_cost_usd": 1.0, "duration_ms": 10, "session_id": "sess-1", "result": "waiting",
+              "usage": {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 1000,
+                        "cache_creation_input_tokens": 5}})
+        emit({"type": "system", "subtype": "init", "session_id": "sess-1", "model": "fake-1"})
+        assistant([{"type": "tool_use", "id": "r2", "name": "Bash",
+                    "input": {"command": launch, "run_in_background": True, "timeout": 7200000}}],
+                  usage={"input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": 3000,
+                         "cache_creation_input_tokens": 4})
+        emit({"type": "result", "subtype": "success", "is_error": False, "num_turns": 2,
+              "total_cost_usd": 1.5, "duration_ms": 10, "session_id": "sess-1", "result": "done",
+              "usage": {"input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": 3000,
+                        "cache_creation_input_tokens": 4}})
     elif mode == "max_turns":
         result(subtype="error_max_turns", is_error=True)
     elif mode == "crash":
@@ -487,6 +509,11 @@ def test_network_calls_are_counted_and_warned(bundle_dir, tmp_path):
     assert is_network_command("$P -m pip install -r r.txt") and is_network_command("git clone a b")
     assert not is_network_command("$P -m mdp_stage tiny --for build")
     assert not is_network_command("python inv_single_ppo_train.py --steps 2000000")
+    # the lean secretary run's false positive: a URL inside a heredoc writing a file
+    assert not is_network_command("cd d; cat > CLAUDE.md <<'EOF'\nsee https://example.org\ncurl later\nEOF\nls")
+    assert not is_network_command("grep -n https:// README.md") and not is_network_command("git status")
+    assert is_network_command("cd d && nohup wget http://x &") and is_network_command("timeout 30 curl x")
+    assert is_network_command("sudo apt-get install -y foo") and is_network_command("uv pip install x")
     web = json.dumps({"type": "assistant", "message": {"id": "m9", "content": [
         {"type": "tool_use", "id": "w", "name": "WebSearch", "input": {"query": "secretary problem"}}]}})
     (ev,) = events_from_claude_line(web, 1.0)
@@ -1060,3 +1087,59 @@ def test_cli_run_writes_report(bundle_dir, tmp_path, capsys):
     assert code == EXIT_STALL
     assert (tmp_path / "runs" / "c1" / "report.tsv").is_file()
     assert cli_main(["report", str(tmp_path / "runs" / "c1")]) == 0
+
+
+def test_host_total_sums_every_result_event_and_turn_ends_are_counted(bundle_dir, tmp_path):
+    from mdp_agent.events import relaunch_count, training_launches
+
+    b = _set_mode(bundle_dir, "turns")
+    _, run_dir = _run(b, tmp_path / "runs")
+    m = _manifest(run_dir)
+    # the lean secretary run: 22 result events, the last holding 4.6 M of 27.9 M
+    assert m["tokens_host"]["cache_read"] == 4000 and m["tokens_host"]["input"] == 11
+    assert m["cost_usd"] == 1.5                        # cumulative in the host's events: the last one
+    assert m["num_turns"] == 9 and m["turn_ends"] == 2  # per turn in the host's events: the sum
+    assert m["relaunches"] == 1
+    assert m["training_launches"] == ["tiny_ppo_train.py -s standard --seed 42 --tag L1"] * 2
+    assert not any("token accounting" in w for w in m["warnings"])
+    row = row_for(run_dir)
+    assert (row["turns"], row["turn_ends"], row["relaunches"]) == (9, 2, 1)
+    assert row["tokens_cache_read"] == 4000
+    # the normalized launch: wrappers and redirections dropped, arguments kept;
+    # a train script named as an argument of another program is not a launch
+    evs = [{"kind": "tool_call", "command": c} for c in (
+        "cd s; export OMP_NUM_THREADS=1\n$P s_ppo_train.py -s standard --seed 42 > a.log 2>&1 &\n"
+        "sleep 2; $P s_ppo_train.py -s standard --seed 43 > b.log 2>&1 &",
+        "time ($P s_ppo_train.py --total_timesteps 40960 --outdir scratch/speed > /tmp/speed.log 2>&1)",
+        "nohup setsid $P s_ppo_train.py -s standard --seed 42 >> a.log 2>&1 &",
+        "rg -n 'x' /opt/inv_single_ppo_train.py | sed -n '1,160p'",
+    )]
+    assert training_launches(evs) == ["s_ppo_train.py -s standard --seed 42", "s_ppo_train.py -s standard --seed 43",
+                                      "s_ppo_train.py --total_timesteps 40960 --outdir scratch/speed",
+                                      "s_ppo_train.py -s standard --seed 42"]
+    assert relaunch_count(evs) == 1
+
+
+def test_prompt_names_the_training_mechanism_and_limit_per_host(bundle_dir):
+    b = load_bundle(bundle_dir)
+    b.caps.compute_preapproved_s = 7200.0
+    b.brain.host = "claude"
+    prompt = run_mod.compose_prompt(b, "s")
+    assert "run_in_background: true" in prompt and "7,200,000 ms" in prompt and "at least 2h" in prompt
+    assert "ten minutes" in prompt and "do not end your turn" in prompt
+    assert "background job of the host" not in prompt
+    b.brain.host = "codex"
+    prompt = run_mod.compose_prompt(b, "s")
+    assert "nohup" in prompt and "allow 2h" in prompt and "run_in_background" not in prompt
+    b.brain.host = "command"
+    b.caps.compute_preapproved_s = None
+    assert "at least 20s" in run_mod.compose_prompt(b, "s")  # falls back to the walltime
+
+
+def test_effort_is_marked_unreported_when_the_host_says_nothing(bundle_dir, tmp_path):
+    # Claude Code's init and result events carry no effort field
+    _, run_dir = _run(_set_mode(bundle_dir, "clean"), tmp_path / "runs")
+    m = _manifest(run_dir)
+    assert m["effort_reported"] is None and m["effort_source"] == "not reported by host"
+    assert row_for(run_dir)["effort_reported"] == "not reported by host"
+    assert not any("effort not applied" in w for w in m["warnings"])

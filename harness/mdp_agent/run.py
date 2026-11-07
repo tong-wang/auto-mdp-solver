@@ -30,7 +30,7 @@ from mdp_agent.backends import BACKENDS, ExecResult
 from mdp_agent.brains import Brain, make_brain
 from mdp_agent.bundle import STALL_FILE, Bundle, BundleError, format_duration
 from mdp_agent.events import (STAGE_TABLE, cache_read_profile, estimate_cost_usd, host_total_tokens,
-                              total_tokens)
+                              relaunch_count, total_tokens, training_launches)
 
 EXIT_COMPLETE = 0
 EXIT_BUNDLE = 2
@@ -156,6 +156,35 @@ def preflight(bundle: Bundle, brain: Brain, python: str) -> list[str]:
     return problems
 
 
+def _training_clause(bundle: Bundle) -> str:
+    """How to launch a training run on this host so a tool time limit cannot
+    kill it. Claude Code's background Bash has a short default limit (the
+    lean secretary run lost three runs at ten minutes and relaunched them
+    with an explicit two-hour timeout); a Codex shell command trained to
+    completion in the foreground (secretary, 2 M steps)."""
+    cap = bundle.caps.compute_preapproved_s or bundle.caps.walltime_s
+    limit = format_duration(cap)
+    if bundle.brain.host == "claude":
+        return (
+            "Launch every training run with `Bash` as `run_in_background: true` "
+            f"and an explicit `timeout` of at least {limit} ({int(cap * 1000):,} ms, "
+            "the pre-approved compute): the default background limit is ten "
+            "minutes, and a run it kills is never scored. Watch it with "
+            "`Monitor` whose command prints only on completion or error."
+        )
+    if bundle.brain.host == "codex":
+        return (
+            "A shell command here has no short default limit: a training run "
+            "may hold one command to completion, or be detached with `nohup "
+            f"setsid … > log 2>&1 &` when several run at once; allow {limit}."
+        )
+    return (
+        "Launch every training run so it outlives the tool call that started "
+        f"it (the host's background mechanism with an explicit timeout of at least "
+        f"{limit}, or `nohup setsid … &`)."
+    )
+
+
 def compose_prompt(bundle: Bundle, skill: str, invocation: str | None = None) -> str:
     """The brain's one instruction. The first line names the conductor
     skill (only the first skill on the line loads; the rest is its
@@ -221,10 +250,16 @@ def compose_prompt(bundle: Bundle, skill: str, invocation: str | None = None) ->
         f"answer or a sign-off you cannot derive, write the question to "
         f"`{n}/{STALL_FILE}` — one paragraph: what you need, why, and where the "
         "pipeline stands — and end the turn without a completion claim. "
-        f"Run training as a background job of the host and watch its log. The "
-        "interpreter is `$MDP_SOLVER_PYTHON`, already provisioned with the "
+        "The interpreter is `$MDP_SOLVER_PYTHON`, already provisioned with the "
         "harness and the domain extra; use it for every command and do not "
         "create or install into another environment.",
+        "",
+        "Training. " + _training_clause(bundle) + " Then wait with the fewest "
+        "wake-ups you can: one watcher that reports only completion or an "
+        "error (no periodic progress lines — each line wakes you for a full "
+        "re-read of the conversation), re-armed as long as it takes, and do "
+        "not end your turn to be woken by job notifications. A run a default "
+        "time limit killed is compute and money lost, then launched again.",
         "",
         "The web, by stage. During `mdp-build` you may search and fetch for "
         "benchmark sources and policy-class vocabulary (a paper's DP, a "
@@ -487,6 +522,9 @@ def run_bundle(
         final_message = (texts[-1].get("text") or texts[-1].get("snippet") or "") if texts else ""
     model_reported = reported.get("model_reported") or (inits[0].get("model") if inits else None)
     effort_reported = reported.get("effort_reported")
+    # Claude Code's init and result events carry no effort field (2.1.318:
+    # only ``per_turn_effort_active``), so on that host it stays unknown
+    effort_source = reported.get("effort_source") or ("host" if effort_reported else "not reported by host")
     if model_reported and reported.get("model_reported") and bundle.brain.model \
             and model_reported != bundle.brain.model:
         warnings.append(f"model not applied: {bundle.brain.model} requested, the host ran {model_reported}")
@@ -495,6 +533,7 @@ def run_bundle(
     manifest.update({
         "warnings": warnings,
         "effort_reported": effort_reported,  # from the host's own record (codex rollout); None = unknown
+        "effort_source": effort_source,      # host | not reported by host
         "config_ignored": config_ignored,    # (source, key) pairs the host said it dropped
         "final_message": final_message,      # the brain's final report (result text, else its last message)
         "host_settings": {k: v for k, v in reported.items() if k not in ("model_reported", "effort_reported")} or None,
@@ -514,7 +553,12 @@ def run_bundle(
         "cache_profile": cache_read_profile(events),  # the per-call cache-read sequence, summarized
         "tokens_host": tokens_host,  # the host's own session total, when the run ended on its own
         "cost_usd": cost,
-        "num_turns": (results[-1].get("num_turns") if results else None),
+        # a Claude run that ends its turn to wait gets one result event per
+        # turn: num_turns and usage are per turn there (cost is cumulative)
+        "num_turns": (sum(int(r.get("num_turns") or 0) for r in results) if results else None),
+        "turn_ends": len(results),                 # result events: each one a full re-read on wake
+        "relaunches": relaunch_count(events),      # training commands run again with the same arguments
+        "training_launches": training_launches(events),
     })
     _write_json(run_dir / MANIFEST, manifest)
     return code, run_dir

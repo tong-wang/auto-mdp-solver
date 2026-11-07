@@ -299,6 +299,7 @@ def codex_reported_settings(home: Path, session_id: str | None = None) -> dict:
                     pl = d.get("payload") or {}
                     sb = pl.get("sandbox_policy")
                     out = {"model_reported": pl.get("model"), "effort_reported": pl.get("effort"),
+                           "effort_source": "codex rollout",
                            "approval_policy": pl.get("approval_policy"),
                            "sandbox_policy": (sb.get("type") if isinstance(sb, dict) else sb),
                            "rollout": str(rollout)}
