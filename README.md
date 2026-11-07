@@ -153,6 +153,31 @@ simulator, the benchmarks, the training, the policy readback, and a
 stage (the next section spells it out). It pauses to ask before any long
 training run.
 
+### 4. Run it unattended
+
+Once a model is signed off, Phase B needs no one in the room. The harness
+ships a launcher, `mdp-agent`, that runs the same skills inside a headless
+host session under caps you set — wall time, a pre-approved training
+length, a token budget, an escalation budget — and exits with a code a
+scheduler can read: complete, stalled on a question, capped, failed. Freeze
+the four files the interview produced (the IR, its sign-off, the
+restatement, a draft run plan) into a bundle, and on any machine with the
+harness, the plugin and your own model login:
+
+```bash
+pip install "auto-mdp-solver[domain]"
+mdp-agent check  my_bundle/            # validates the bundle and the host
+mdp-agent run    my_bundle/ --out runs/
+mdp-agent report runs/*/               # one TSV row per run: outcome, timings, tokens, cost
+```
+
+A question the skills would have asked a person — a sign-off that cannot be
+derived, a cap too small for the plan — ends the run as a *stall* with the
+question written out, never as a guess. Works with Claude Code or Codex as
+the host; the [harness README](harness/README.md#agent-mode-mdp-agent) has
+the bundle format, the caps, what the host must provide, and what a run
+leaves behind.
+
 ## What the pipeline does
 
 A coding-agent plugin (Claude Code, Codex) + Python toolchain that builds a **trained, deployable
@@ -289,6 +314,7 @@ fallback, so there is no Codex-specific manifest to keep in sync.
 | `AGENTS.md` | symlink to `CLAUDE.md`, for hosts that read only that name |
 | `.claude/skills/`, `.agents/skills/` | symlinks into `plugin/skills/`, so a session in this checkout loads the skills under development (Claude Code / Codex) |
 | `cases/` | auto-solve test cases: one folder per case, built end-to-end by the skill |
+| `env/` | a reference host for agent mode: the Apptainer definition and job scripts that ran the blind campaigns (ships in neither artifact) |
 
 ## License
 

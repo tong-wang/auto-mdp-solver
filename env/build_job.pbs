@@ -1,0 +1,20 @@
+#!/bin/bash
+# Build the image on a compute node. Edit the three site lines (queue,
+# project, ROOT); keep the node-local APPTAINER_TMPDIR — a build on a
+# network tmpdir fails on extended attributes. Stage plugin/ and harness/
+# beside mdp_agent.def first (git archive <tag> plugin harness | tar -x).
+#PBS -N mdp_agent_build
+#PBS -q <queue>
+#PBS -P <project>
+#PBS -l select=1:ncpus=4:mem=16gb
+#PBS -l walltime=02:00:00
+#PBS -j oe
+ROOT=<shared folder holding env/ and the staged plugin/ harness/>
+export APPTAINER_CACHEDIR=$ROOT/cache
+export APPTAINER_TMPDIR=/tmp/${USER}_sifbuild_$$
+mkdir -p "$APPTAINER_TMPDIR"
+echo "host $(hostname) start $(date -Is) tmp $APPTAINER_TMPDIR ($(df -h /tmp | tail -1))"
+cd "$ROOT" && apptainer build --fakeroot --force "$ROOT/mdp_agent.sif" mdp_agent.def > "$ROOT/build.log" 2>&1
+RC=$?
+rm -rf "$APPTAINER_TMPDIR"
+echo "build exit $RC end $(date -Is)"; ls -la "$ROOT/mdp_agent.sif" 2>/dev/null; tail -5 "$ROOT/build.log"

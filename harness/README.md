@@ -30,5 +30,172 @@ Requires Python ≥ 3.12. The version number tracks the plugin release it was
 cut from (`v0.10.17` ↔ plugin `0.10.17`), so the skills and the harness a
 workspace holds are comparable by one number.
 
+## Agent mode (`mdp-agent`)
+
+The same pipeline with no human in the loop. Phase A — the interview that
+produces the signed-off model — is done once, in an agent session, by a
+person. Phase B — build, solve, interpret, package — can then be run as many
+times as wanted, unattended, under caps, by a scheduler that reads one exit
+code. The launcher drives the *unchanged* plugin skills inside a host coding
+agent; it adds no solver of its own.
+
+```bash
+pip install "auto-mdp-solver[domain]"
+mdp-agent check  my_bundle/                 # validate the bundle, show the launch it would make
+mdp-agent run    my_bundle/ --out runs/     # one unattended run; the exit code is the outcome
+mdp-agent report runs/*/                    # one TSV row per run folder
+```
+
+### The bundle
+
+A bundle is a folder holding `job.json` and the domain folder `{name}/` with
+the four files Phase B starts from:
+
+| file | where it comes from |
+|---|---|
+| `{name}_schema.json` | the frozen IR — written by the interview (`mdp-formalize`) |
+| `{name}.signoff.json` | its sign-off record, same source |
+| `{name}.restatement.md` | the plain-English restatement the sign-off approved |
+| `{name}.runplan.draft.json` | the run plan `mdp-solve` would otherwise confirm with you: take an attended run's `{name}.runplan.json`, or write one in that shape, and save it under this name |
+
+The verbal problem statement is deliberately **not** part of the bundle: the
+brain works from the frozen IR, as the pipeline does after sign-off. A
+bundle holding `{name}/STALL.md` is refused — that file is a stalled run's
+question, not an input.
+
+`job.json` names the domain, the caps and the brain:
+
+```json
+{
+  "name": "secretary",
+  "variant": "frozen",
+  "caps": {
+    "walltime": "6h",
+    "compute_preapproved": "90m",
+    "escalation_rounds": 1,
+    "cores": 4,
+    "tokens": 3000000,
+    "cache_read_tokens": 300000000,
+    "max_turns": 3000,
+    "budget_usd": 25
+  },
+  "brain": {
+    "host": "claude",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "plugin_dir": "/opt/auto-mdp-solver/plugin"
+  }
+}
+```
+
+`caps` are the answers to every question the skills would have asked a
+person, plus the hard stops:
+
+| cap | meaning | enforced by |
+|---|---|---|
+| `walltime` (required) | wall-clock limit for the whole run; the process group is terminated at the limit | launcher, every host |
+| `compute_preapproved` | the training launch length approved in advance — the skills' ">30 minutes?" question, answered | the brain, by the prompt |
+| `escalation_rounds` | how many L2+ rounds the run plan may open | the brain, by the prompt |
+| `cores` | cores available to training, stated to the brain | the brain, by the prompt |
+| `tokens` | fresh tokens (input + output + cache writes) the brain may consume | launcher, every host |
+| `cache_read_tokens` | cached context re-read across the run — its own cap, since it is the larger number | launcher, every host |
+| `max_turns`, `budget_usd` | the host's own turn and dollar limits | Claude Code only; recorded unenforced on Codex |
+
+`brain` picks the host and the model. `host` is `claude` (Claude Code in
+print mode), `codex` (Codex CLI in exec mode) or `command` (any program that
+emits one of the two stream shapes — the test double). `model` and `effort`
+are required: a host's headless default can sit below the plugin's tested
+floor (Opus 5 or above; GPT-5.6 at medium or higher), and the manifest must
+say what ran. `plugin_dir` is the plugin checkout the skills load from; its
+version must equal the installed harness version. Optional: `rates` (USD per
+million tokens for input / output / cache_read / cache_create, for a cost
+figure when the host reports none), `tools_denied` (the network-fetching
+commands, denied on Claude Code by default; recorded, not enforced, on
+Codex), `env` and `extra_args` passed to the host.
+
+**Authentication is the operator's own.** On Claude Code the run uses the
+login of whoever launches it. On Codex the launcher creates a fresh
+`CODEX_HOME` inside the run folder and logs the key from `OPENAI_API_KEY`
+(or a file named by `OPENAI_API_KEY_FILE`) into it, then deletes the stored
+key when the run ends; setting `brain.env.CODEX_HOME` instead points Codex
+at a home with its own login (a ChatGPT account, say — note that a plan
+account rejects API-only models and brings its managed requirements along).
+
+### What a run produces
+
+`mdp-agent run` copies the domain folder into a fresh run folder
+`{name}-{timestamp}/`, writes the manifest *before* the brain starts,
+launches the host under the caps, and exits with:
+
+| code | status | meaning |
+|---|---|---|
+| 0 | `complete` | the package gate passes and `{name}/{name}_policy.py` exists |
+| 2 | `bundle` | the bundle or the host fails validation (nothing was launched) |
+| 3 | `stall` | the brain needed a human answer — `stall.json` holds the question |
+| 4 | `cap` | walltime, tokens, turns or budget stopped it |
+| 5 | `brain` | the host program failed |
+| 6 | `incomplete` | the brain ended cleanly without completing |
+
+The run folder holds `manifest.json` (the launch, the caps, what the host
+reports it actually ran, warnings, tokens, cost and the final report),
+`prompt.md` (the brain's one instruction), `transcript.jsonl` (the host's
+raw stream), `events.jsonl` (the same, normalized so rows from either host
+compare), `progress.json` (rewritten at every gate and every 15 s — what a
+person watching a queue reads), `brain.stderr`, `gate_final.txt`,
+`report.tsv`, and the domain folder with everything the brain built —
+`results/`, the leaderboard, the readback, the policy wrapper. Each tool
+call in the event log is tagged with the pipeline stage it fell in, so a
+web call during `mdp-solve` or later is counted as a protocol violation
+(`web_in_solve`), while one during `mdp-build` — a benchmark's source, a
+published heuristic — is allowed and logged.
+
+### What the host must provide
+
+`mdp-agent check` tests the first five; the rest a person arranges.
+
+- Python 3.12 or newer with `auto-mdp-solver[domain]` installed — or pass
+  `--python`, or set `$MDP_SOLVER_PYTHON`; the brain is told to use that
+  interpreter and to install nothing.
+- The installed harness version equal to the plugin's version at
+  `brain.plugin_dir`.
+- The host CLI on `PATH`: `claude` or `codex`.
+- `brain.model` and `brain.effort` stated.
+- For Codex, a key in the environment or an operator home in `brain.env`.
+- A non-root user: Claude Code refuses to bypass permissions as root, and an
+  unattended run needs that bypass.
+- Network to the model API, and nothing else is needed: the pipeline's
+  packages are installed ahead of time.
+- Isolation. The launcher bypasses the host's permission prompts, because
+  nobody is there to answer them; the container (or VM, or job) the run
+  sits in is the sandbox. Do not run a bundle you did not write on a
+  machine holding credentials you care about: the bundle's files reach the
+  model's context, and a crafted one could direct the brain to misuse the
+  key the run was given.
+- Cores and memory for the training the run plan asks for; `caps.cores`
+  tells the brain what it has.
+
+Verified hosts, as of this version: Claude Code 2.1.319 and codex-cli
+0.167.0, in a `python:3.12-slim` container with Node, CPU-only torch and the
+plugin checkout, on a PBS cluster — the definition and job scripts are in
+the repository's [`env/`](https://github.com/tong-wang/auto-mdp-solver/tree/main/env)
+folder. The Claude route has run blind end to end (two complete campaigns,
+one capped); the Codex route has run end to end through an operator home,
+and its API-key login is verified to authenticate.
+
+### The cost of carried context
+
+Everything the brain has read is re-read on every call: a complete campaign
+re-reads 20–30 M cached tokens over 90–130 calls, about a quarter million
+per call, on either host. Two optional knobs under `job.context` are
+recorded in the manifest and the report so runs with and without compare:
+`"lean_reading": true` adds a reading-discipline rule to the prompt (only
+the slices the current step names), and `"autocompact_tokens": N` passes
+the host's auto-compaction window (`--autocompact` on Claude Code,
+`model_auto_compact_token_limit` on Codex) — a window the host compacts
+within at its own moments, not a compaction at the stage seams. The
+report's `cache_read_max / mean / slope` columns are how their effect is
+read; Codex reports usage once per turn, so its slope is empty. Both knobs
+await their first measured run.
+
 Documentation, the per-domain spec, the frozen example domains and the test
 cases live in the repository. MIT license.

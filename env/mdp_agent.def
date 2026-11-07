@@ -1,0 +1,53 @@
+# Reference host for `mdp-agent run`: Apptainer definition.
+#
+# Builds an image holding the harness (with the domain extra, CPU-only
+# torch), the plugin checkout, and both host CLIs — and nothing of any case.
+# Stage the two folders beside this file from a release tag first:
+#
+#   git archive v0.12.0 plugin harness | tar -x
+#   apptainer build --fakeroot mdp_agent.sif mdp_agent.def
+#
+# The harness version then equals the plugin version, which `mdp-agent check`
+# requires. Build on node-local temp (see build_job.pbs): a network tmpdir
+# fails on extended attributes. Verified 2026-11-06 on a PBS cluster with
+# Claude Code 2.1.319 and codex-cli 0.167.0 (env/README.md).
+
+Bootstrap: docker
+From: python:3.12-slim
+
+%setup
+    # a site that exports APPTAINER_BIND into every container, the build one
+    # included, needs the mount points in the rootfs before %post runs;
+    # harmless elsewhere — adjust to your site's bind list
+    mkdir -p $APPTAINER_ROOTFS/scratch
+
+%files
+    plugin  /opt/auto-mdp-solver/plugin
+    harness /opt/auto-mdp-solver/harness
+
+%post
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends curl git ca-certificates build-essential procps
+    curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+    apt-get install -y --no-install-recommends nodejs
+    npm install -g @anthropic-ai/claude-code @openai/codex
+    python3 -m venv /opt/venv
+    /opt/venv/bin/pip install --no-cache-dir --upgrade pip
+    # the CPU wheel keeps the image near 1 GB; scipy because several cases declare it
+    /opt/venv/bin/pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+    /opt/venv/bin/pip install --no-cache-dir "/opt/auto-mdp-solver/harness[domain]" "scipy>=1.11,<2"
+    rm -rf /var/lib/apt/lists/* /root/.npm /root/.cache
+    chmod -R a+rX /opt/auto-mdp-solver /opt/venv
+
+%environment
+    export MDP_SOLVER_PYTHON=/opt/venv/bin/python
+    export MDP_AGENT_PLUGIN_DIR=/opt/auto-mdp-solver/plugin
+    export PATH=/opt/venv/bin:/usr/local/bin:$PATH
+
+%runscript
+    exec "$@"
+
+%labels
+    purpose "auto-mdp-solver agent-mode host: harness[domain] + plugin + Claude Code CLI + Codex CLI, CPU torch, no cases"

@@ -1,0 +1,42 @@
+#!/bin/bash
+# One unattended run per job. Submit with
+#   qsub -N <name> -v BUNDLE=<bundle dir name>[,SIF=<image file>] run_job.pbs
+# (a deferred start is plain `qsub -a YYMMDDhhmm`). Edit the site lines;
+# keep the three things that make the run clean: a fresh home per run, a
+# clean environment with the credential passed explicitly, and the bundle
+# mounted read-only.
+#PBS -q <queue>
+#PBS -P <project>
+#PBS -l select=1:ncpus=4:mem=16gb
+#PBS -l walltime=06:00:00
+#PBS -j oe
+ROOT=<shared folder holding bundles/ runs/ and the image>
+SIF=$ROOT/${SIF:-mdp_agent.sif}
+BUNDLE_DIR=$ROOT/bundles/$BUNDLE
+RUN=$ROOT/runs/${BUNDLE}_$(date +%Y%m%d_%H%M%S)
+HOME_DIR=$RUN/home
+mkdir -p "$RUN" "$HOME_DIR"
+export APPTAINER_CACHEDIR=$ROOT/cache APPTAINER_TMPDIR=$ROOT/tmp
+echo "host $(hostname)  start $(date -Is)  bundle $BUNDLE_DIR  image $SIF  run $RUN"
+
+# --- credential: one of the two blocks, matching the bundle's brain.host ---
+# Claude Code: a long-lived token from `claude setup-token`, kept outside the repo
+CRED=(--env CLAUDE_CODE_OAUTH_TOKEN="$(cat "$ROOT/.oauth_token")")
+# Codex, API key: the launcher logs it into a fresh home inside the run folder
+# CRED=(--env OPENAI_API_KEY="$(cat "$ROOT/.openai_key")")
+# Codex, operator home (a ChatGPT login): a writable home holding auth.json,
+# with the bundle's brain.env CODEX_HOME=/codex_home — Codex rewrites
+# auth.json and writes sessions and state beside it
+# CRED=(--bind "$ROOT/codex_home":/codex_home)
+
+# `--home dir:/home/runner` is how HOME is set: Apptainer refuses `--env HOME=`
+apptainer exec --contain --cleanenv \
+  --home "$HOME_DIR":/home/runner \
+  --bind "$BUNDLE_DIR":/bundle:ro --bind "$RUN":/run_out \
+  "${CRED[@]}" \
+  --env OMP_NUM_THREADS=4 --env MKL_NUM_THREADS=4 \
+  "$SIF" mdp-agent run /bundle --out /run_out
+RC=$?
+echo "exit $RC  end $(date -Is)"
+cat "$RUN"/*/report.tsv 2>/dev/null
+exit $RC
