@@ -314,7 +314,7 @@ fallback, so there is no Codex-specific manifest to keep in sync.
 | `AGENTS.md` | symlink to `CLAUDE.md`, for hosts that read only that name |
 | `.claude/skills/`, `.agents/skills/` | symlinks into `plugin/skills/`, so a session in this checkout loads the skills under development (Claude Code / Codex) |
 | `cases/` | auto-solve test cases: one folder per case, built end-to-end by the skill |
-| `env/` | a reference host for agent mode: the Apptainer definition and job scripts that ran the blind campaigns (ships in neither artifact) |
+| `env/` | a reference host for agent mode: the container image and run script that ran the blind campaigns (ships in neither artifact) |
 
 ## License
 

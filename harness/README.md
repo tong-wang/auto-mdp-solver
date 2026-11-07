@@ -176,9 +176,9 @@ published heuristic — is allowed and logged.
 
 Verified hosts, as of this version: Claude Code 2.1.319 and codex-cli
 0.167.0, in a `python:3.12-slim` container with Node, CPU-only torch and the
-plugin checkout, on a PBS cluster — the definition and job scripts are in
-the repository's [`env/`](https://github.com/tong-wang/auto-mdp-solver/tree/main/env)
-folder. The Claude route has run blind end to end (two complete campaigns,
+plugin checkout, under a batch scheduler — the image recipe and a
+one-command run script are in the repository's
+[`env/`](https://github.com/tong-wang/auto-mdp-solver/tree/main/env) folder. The Claude route has run blind end to end (two complete campaigns,
 one capped); the Codex route has run end to end through an operator home,
 and its API-key login is verified to authenticate.
 
