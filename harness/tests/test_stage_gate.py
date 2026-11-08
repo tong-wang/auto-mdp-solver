@@ -143,6 +143,11 @@ def test_package_entry_passes_with_full_artifact_tree(tmp_path, ir_doc, capsys):
     (run / "tiny_ppo_eval_base.tsv").write_text("x\n")
     fp = load_ir(d / "tiny_schema.json").mdp_fingerprint()
     (run / "base_ppo_args.txt").write_text(f"ir_mdp_fingerprint: {fp}\n")
+    # the campaign log is part of the record a package delivers: without it
+    # the gate blocks (a blind run once shipped a policy with no ESCALATION.md)
+    results, code = run_gate(d, "package")
+    assert code == 1 and _statuses(results)["escalation.log"] == "FAIL"
+    (d / "ESCALATION.md").write_text("# log\n")
     results, code = run_gate(d, "package")
     assert code == 0
     # the minimal IR declares no tier-2 stance, so the §14 readback is not
@@ -199,6 +204,7 @@ def test_stale_beside_current_warns_but_does_not_block(tmp_path, ir_doc, capsys)
     bench.mkdir(parents=True)
     (bench / "a.tsv").write_text("x\n")
     (bench / "b.tsv").write_text("x\n")
+    (d / "ESCALATION.md").write_text("# log\n")
     _, code = run_gate(d, "package")
     assert code == 0  # WARN does not fail the gate
 
@@ -273,6 +279,14 @@ def test_only_package_makes_the_readback_blocking():
     for op in ("build", "solve", "escalate", "interpret"):
         assert check_research_deliverables not in OPS[op]
     assert check_research_deliverables in OPS["package"]
+
+
+def test_the_campaign_log_is_required_where_runs_are_addressed_and_delivered():
+    from mdp_stage.gate import check_escalation_log
+
+    for op in ("build", "solve", "interpret"):
+        assert check_escalation_log not in OPS[op]
+    assert check_escalation_log in OPS["escalate"] and check_escalation_log in OPS["package"]
 
 
 # -- expensive checks: failure plumbing only ---------------------------------

@@ -479,7 +479,7 @@ OPS: dict[str, list] = {
        check_interpret_owed],
     "package": _FREEZE_CORE
     + [check_runplan, check_baselines, check_rl_artifacts, check_rl_current,
-       check_research_deliverables],
+       check_escalation_log, check_research_deliverables],
 }
 
 # checks whose cost is a training-gate re-run, listed so the table can say

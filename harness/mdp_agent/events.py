@@ -214,6 +214,14 @@ def events_from_claude_line(line: str, t: float) -> list[dict]:
                         f"{p.get('name')}@{p.get('version')}"
                         for p in (d.get("plugins") or []) if isinstance(p, dict)
                     ]})
+    elif kind == "system" and d.get("subtype") == "compact_boundary":
+        # the host compacted the conversation (--autocompact): what it held
+        # before and after, and how much it has dropped so far
+        m = d.get("compact_metadata") or {}
+        out.append({"t": t, "kind": "compaction", "trigger": m.get("trigger"),
+                    "pre_tokens": m.get("pre_tokens"), "post_tokens": m.get("post_tokens"),
+                    "dropped_total": m.get("cumulative_dropped_tokens"),
+                    "duration_ms": m.get("duration_ms")})
     elif kind == "assistant":
         msg = d.get("message") or {}
         for block in msg.get("content") or []:

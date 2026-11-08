@@ -115,6 +115,9 @@ FAKE_BRAIN = textwrap.dedent('''
               "usage": {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 1000,
                         "cache_creation_input_tokens": 5}})
         emit({"type": "system", "subtype": "init", "session_id": "sess-1", "model": "fake-1"})
+        emit({"type": "system", "subtype": "compact_boundary", "compact_metadata": {
+              "trigger": "auto", "pre_tokens": 120416, "post_tokens": 13417,
+              "cumulative_dropped_tokens": 106999, "duration_ms": 50620}})
         assistant([{"type": "tool_use", "id": "r2", "name": "Bash",
                     "input": {"command": launch, "run_in_background": True, "timeout": 7200000}}],
                   usage={"input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": 3000,
@@ -1101,9 +1104,12 @@ def test_host_total_sums_every_result_event_and_turn_ends_are_counted(bundle_dir
     assert m["num_turns"] == 9 and m["turn_ends"] == 2  # per turn in the host's events: the sum
     assert m["relaunches"] == 1
     assert m["training_launches"] == ["tiny_ppo_train.py -s standard --seed 42 --tag L1"] * 2
+    assert m["compactions"] == [{"t": m["compactions"][0]["t"], "pre_tokens": 120416, "post_tokens": 13417}]
+    (c,) = [e for e in _events(run_dir) if e["kind"] == "compaction"]
+    assert c["trigger"] == "auto" and c["dropped_total"] == 106999
     assert not any("token accounting" in w for w in m["warnings"])
     row = row_for(run_dir)
-    assert (row["turns"], row["turn_ends"], row["relaunches"]) == (9, 2, 1)
+    assert (row["turns"], row["turn_ends"], row["relaunches"], row["compactions"]) == (9, 2, 1, 1)
     assert row["tokens_cache_read"] == 4000
     # the normalized launch: wrappers and redirections dropped, arguments kept;
     # a train script named as an argument of another program is not a launch

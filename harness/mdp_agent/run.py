@@ -561,6 +561,9 @@ def run_bundle(
         # turn: num_turns and usage are per turn there (cost is cumulative)
         "num_turns": (sum(int(r.get("num_turns") or 0) for r in results) if results else None),
         "turn_ends": len(results),                 # result events: each one a full re-read on wake
+        "compactions": [{"t": round(e["t"], 1), "pre_tokens": e.get("pre_tokens"),
+                         "post_tokens": e.get("post_tokens")}
+                        for e in events if e.get("kind") == "compaction"],
         "relaunches": relaunch_count(events),      # training commands run again with the same arguments
         "training_launches": training_launches(events),
     })

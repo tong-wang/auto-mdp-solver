@@ -205,9 +205,18 @@ within at its own moments, not a compaction at the stage seams. The
 report's `cache_read_max / mean / slope` columns are how their effect is
 read; Codex reports usage once per turn, so its slope is empty.
 
-The first measured run of `lean_reading` moved the build-phase ramp by
-about 2 %: the brain was already reading only what it needed, and the ramp
-is the conversation itself. What that run paid for instead was waiting.
+A four-run A/B on one bundle settled what the knobs do. `lean_reading`
+moved the build-phase ramp by about 2 %: the brain was already reading only
+what it needed, and the ramp is the conversation itself. `autocompact_tokens`
+at a window below the run's natural peak cut cache reads by a third and cost
+more anyway: after each compaction the brain re-read its files (cache writes
+up by two thirds), re-issued launch commands, ended turns to wait, and
+delivered less — one training seed instead of three, a smaller evaluation,
+and no campaign log; the manifest lists each boundary under `compactions`.
+The context is the brain's working memory, and the lever that paid was the
+training instruction below: 37 % fewer cache reads, 23 % less cost, 25 %
+less wall, the same leaderboard to the digit. What the earlier runs paid for
+was waiting.
 A brain that ends its turn to wait for a training job is re-woken by every
 job notification, and each wake re-reads the whole conversation; a run
 launched under a host's default time limit is killed, never scored, and

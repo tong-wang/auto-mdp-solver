@@ -22,7 +22,7 @@ COLUMNS = [
     *[f"t_{op}" for op in OPS],
     "tokens_fresh", "tokens_in", "tokens_out", "tokens_cache_read", "tokens_cache_create",
     "model_calls", "cache_read_max", "cache_read_mean", "cache_read_slope",
-    "lean_reading", "autocompact", "cost_usd", "cost_source", "runplan_target", "result_runs",
+    "lean_reading", "autocompact", "compactions", "cost_usd", "cost_source", "runplan_target", "result_runs",
     "policy_file", "stall",
 ]
 
@@ -121,6 +121,7 @@ def row_for(run_dir: str | Path) -> dict:
         "cache_read_slope": profile.get("slope"),
         "lean_reading": context.get("lean_reading", False),
         "autocompact": context.get("autocompact_tokens"),
+        "compactions": len(manifest.get("compactions") or [e for e in events if e.get("kind") == "compaction"]),
         "cost_usd": manifest.get("cost_usd"),
         "cost_source": manifest.get("cost_source") or ("host" if manifest.get("cost_usd") is not None else "none"),
         "runplan_target": target,
