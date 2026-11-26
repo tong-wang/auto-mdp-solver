@@ -891,7 +891,7 @@ def test_preflight_passes_when_everything_matches(bundle_dir, plugin_dir, monkey
 
 
 def test_unset_model_or_effort_fails_preflight(bundle_dir, plugin_dir, monkeypatch):
-    """The first real run (vanda, 2026-11-06) defaulted to Sonnet with the
+    """The first real run (2026-11-06) defaulted to Sonnet with the
     model unset — below the plugin's floor — and the host records no effort."""
     monkeypatch.setattr(run_mod, "probe_interpreter", lambda py, need_domain=True: {
         "python": "3.12.0", "ok": True, "missing": [], "harness_version": "9.9.9"})
@@ -1036,7 +1036,7 @@ def test_gate_detection_from_shell_command():
 
 
 def test_stage_table_call_is_a_named_gate_that_opens_no_op(bundle_dir, tmp_path):
-    """secretary run 2 (vanda): a bare `mdp_stage <dir>` call showed up as a
+    """secretary run 2: a bare `mdp_stage <dir>` call showed up as a
     gate with op None in progress.json — it is the stage table."""
     job = json.loads((bundle_dir / "job.json").read_text())
     job["brain"]["argv"][-1] = "table"
