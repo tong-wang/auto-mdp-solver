@@ -368,6 +368,21 @@ def test_the_largest_share_left_is_picked_ties_by_join_order():
     assert pool.pick([c, d])[0] is c and pool.pick([d, c])[0] is d
 
 
+def test_an_enqueued_trial_runs_even_when_it_fills_the_budget():
+    """A WAITING trial is already counted, so a study whose count is reached
+    while it still holds one has an ask left — the ask is what runs it. Read
+    as full, the study stranded its warm start under --max-trials 1, and every
+    reference trial once N was no larger than the number enqueued."""
+    m = _member(n=2)
+    for x in (0.25, 0.75):
+        m.study.enqueue_trial({"x": x})
+    assert pool.counts(m.study) == (2, 0)
+    stop = _loop(m)
+    assert "holds 2/2" in stop
+    assert [(t.state, t.params["x"]) for t in m.study.trials] == [
+        (TrialState.COMPLETE, 0.25), (TrialState.COMPLETE, 0.75)]
+
+
 def test_fail_is_redrawn_and_the_study_ends_at_exactly_n():
     calls = iter([RuntimeError("diverged")] + [0.5] * 10)
 

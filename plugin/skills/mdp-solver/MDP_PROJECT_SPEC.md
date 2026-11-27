@@ -1575,7 +1575,8 @@ stage the campaign has not claimed.
 **Tier 2 — algorithm knobs**, owned by the family's tuning space and
 deliberately **not** enumerated here. `learning_rate`, `n_steps`, `batch_size`,
 `n_epochs`, `gae_lambda`, `ent_coef`, `vf_coef`, `clip_init`, `max_grad_norm`,
-`gamma`, `net_arch`, `normalize_advantage` and any extractor knobs are
+`gamma`, `net_arch`, `normalize_advantage`, `target_kl` and any extractor
+knobs are
 whatever `mdp_tuning`'s space
 for that family declares; `python -m mdp_tuning <domain-dir> --show-space` is
 the machine-readable oracle. §8.6 already obliges a new family to bring its own
@@ -1624,6 +1625,9 @@ nothing, and that is correct.
   flat schedule while every artifact says it was tuned. Nothing in the run
   distinguishes that from a schedule that was derived — which is why
   `mdp_conformance`'s `scripts.schedule_pairs` reports a half-exposed pair.
+  A *declared* flat schedule is the opposite case: a study may set the ratio
+  (`--derive lr_final=1`, never above 1, recorded on the study — §8.6), and
+  then every artifact says what the run trained on.
   A script exposing *neither* half is a tier-2 completeness question, not this
   one — `mdp_tuning --show-space` is where that surfaces (§8.6).
 - For high instance-variance domains pass `stats_window_size=500` (or more) to the model: the default 100-episode rolling `ep_rew_mean` swings even under a static policy.
@@ -1984,11 +1988,11 @@ cites its own result and stays at L1:
 | `gamma` | γ = β. Undiscounted indefinite horizon: γ = 1 − 1/T̄. γ < β only as a logged L2(hp) bias-variance move; γ > β never (more bias *and* more variance). |
 | `gae_lambda` | λ sets the credit horizon `1/(1−λ)`. Choose the L1 value from **where action consequences realize** — which may be far shorter than the episode (a 2048 merge chain pays within ~10–20 moves; short credit won there, λ 0.90–0.95, game2048 #E34/#E38) or span the whole remaining horizon (an exploratory pull pays over everything after it; long credit was mandatory there, λ 0.99+, mab #E35 — at 167 steps of credit over T=20000, 2 of 3 seeds never learned at all). Coverage `(1/(1−λ))/T̄` is the diagnostic lens, not a formula: a λ carried across a horizon change silently changes what it means, so **re-examine it — in either direction — whenever T̄ moves**; it is per-instance, never a transferable tuned constant. No universal floor or band exists: the two campaigns' optima bracket ~2% to ~17% coverage. |
 | `n_envs`, `n_steps` | rollout = n_steps × n_envs ≥ max(2048 transitions, 10 episodes); n_envs = 4 default, structural, never tuned; long T̄ → raise n_envs before inflating n_steps. That ordering is an **L1 move**, made once when the train script's defaults are written. At L2 it no longer applies: `mdp_tuning` holds n_envs at that default — it is a forced-move lock, not a knob — and meets the same floor from the other side, raising the n_steps lower bound to ⌈10·T̄/n_envs⌉ (`--episode-len`, `--min-rollout-episodes`). |
-| `batch_size` | rollout/32 … rollout/8, power of two. |
+| `batch_size` | rollout/32 … rollout/8, power of two. `mdp_tuning`'s default range tops out at rollout/8 of the largest rollout a trial can have. |
 | LR schedule | exogenous noise dominates reward variance (read the IR's uncertainty block) → 1e-4 → 1e-5; near-deterministic dense-reward → 3e-4 → 3e-5. `lr_final = lr_init/10`. |
 | clip schedule | 0.2 → 0.05 (`clip_final = clip_init/4`). |
 | `ent_coef` | 0.005; 0.01+ where premature determinism is a known hazard (bandit-like exploration, sparse success). |
-| `n_epochs`, `target_kl` | 10 / 0.02 fixed; target_kl is the safety valve, never tuned — repeated `approx_kl` truncation is the LR-too-high signal, fix the LR. |
+| `n_epochs`, `target_kl` | **Set by the displacement per rollout** (below the table). The passes follow the rollout's cost and the policy class: rollouts cheap relative to the update (an in-process simulator — every IR-era domain) and a discrete (softmax) policy → `n_epochs` 2; expensive rollouts (an external simulator, a real system) or a smooth continuous (Gaussian) policy → 10. The 10 is the PPO paper's MuJoCo setting (10 epochs, 2048-step batch, minibatch 64, Adam 3e-4, no KL stop; the same paper used 3 on Atari), chosen where squeezing each rollout paid and a Gaussian policy with a shared log-std saturates the clip gently. `target_kl` 0.02 on both branches, as the brake that ends the passes when the clip fails to hold — at 2 passes it is expected never to trip. **Repeated truncation says the step per rollout is too large, and it has three levers:** lower the LR, cut the passes, or move the stop — read which from the valve statistics below. The 2 is one campaign's measurement (game2048, upstream #107), so it is a prior a study checks: `mdp_tuning` searches `n_epochs` at `core` and `target_kl` at `breadth`. |
 | `norm_obs` | §8.3 decision per the IR (heterogeneous stationary → on; drifting/accumulator obs → off, prefer sufficient-statistic obs). Both values are reachable from the CLI (`--no_norm_obs`, §8.2 tier 1) — a derivation whose result the script cannot express is not a derivation. **The signal is a prior, not a verdict**: both of its branches are claims about the state distribution a *trained* policy visits, so neither is observable when the row is applied, and two campaigns have falsified it in opposite directions (mab #E8/#E10 → +71.9 for the ON the rule ruled out; adi_flex F36–F38 → a 74.6-point observation-encoding artifact that exists only at the ON the rule prescribed; §8.3). So derive it *and* let `mdp_tuning`'s `breadth` tier check it — a campaign that opens it records the outcome the way γ's bias-variance move is recorded. Where the derived value is computed at runtime, §8.3's `BooleanOptionalAction` rule applies. |
 | `norm_reward` | on, with `gamma=args.gamma` passed (§8.3). Reachable in `mdp_tuning`'s `all` scope and held at this value below it: §8.3's own reasoning — training-only, largely redundant with `normalize_advantage` — is what puts it in the frozen tier rather than at `breadth`, and no campaign has yet moved it. It is there for reachability, since a derivation nothing can contradict is not one. |
 | `normalize_advantage` | on. PPO's per-minibatch rescaling of advantages to zero mean / unit variance, exposed as `--no-normalize-advantage`. It is stated here rather than inherited silently from SB3 because §8.3 *reasons from* it — it is the premise that downgrades reward norm to a critic-scaling detail — and a load-bearing premise no script exposes is one no campaign can check. `mdp_tuning` opens it at `breadth`. Off only as a logged L2 move: the one measurement is decisively for the default (adi_flex A14, +108.05 main effect for ON, ~6× worse seed dispersion for OFF), which is also why searching it is cheap rather than dangerous. |
@@ -1996,16 +2000,62 @@ cites its own result and stays at L1:
 | budget | ceiling = 20k–50k episodes × T̄ steps AND ≥ ~300 updates. **A training run runs to its budget — no early stopping.** The training trajectory is too noisy to make any judgment from; judgment happens post-hoc, on CRN evals of saved checkpoints (the selection row). Early stopping exists only in tuning trials (§9.7), where it reads the periodic CRN eval, never the rollout curve, and the arm is one of many. |
 | model selection | **Post-hoc, cost-sized funnel (§9.7).** `CheckpointCallback` every ~5% of budget (~20 checkpoints — `--checkpoint-every-frac 0.05`, §8.2); after training, evaluate **every checkpoint on one CRN selection block** (disjoint from the protocol block — `--first-seed`, §9.7), whose size follows the evaluator's cost (~2048 seeds where eval is vectorized and cheap, ~256 where an episode runs thousands of Python-stepped steps); **shortlist the top-k by selection mean** (k = 3 default, 5 as the refinement where the protocol eval is affordable); confirm the shortlist on the protocol block; ship the winner. The **band** — checkpoints within 2 SE-of-the-difference of the top — is a diagnostic, not a stage: a band wider than k says the plateau is wider than the shortlist (raise k); a band of one says the run is still climbing (a budget question — the extension rule above — not a selection one). No `EvalCallback`, no live selection env, no `sync_envs_normalization` — the machinery that selected a generalist's checkpoint on one wrong cell (mab #E36 V4) simply isn't there, and the post-hoc form scores each checkpoint under its own normalizer, on any cell, CRN-paired by construction. **The terminal checkpoint is never the deliverable** — selecting *at all* is worth +43 (mab #E33), and on game2048's eight 4x4 legs the shortlist's protocol winner beat the live callback's pick in 2 of 8 (by 2.5k and 3.3k, where the pick ranked 4th on the selection block) and the selection top-1 matched the protocol winner in 7 of 8 (#88). |
 
+**The displacement per rollout** — the `n_epochs` / `target_kl` row's
+rationale. Four PPO knobs act on one quantity, how far the policy moves on one
+rollout: the learning rate sets the size of one minibatch step, `n_epochs`
+(times the minibatches per pass) the number of steps, `clip_range` where a
+sample's incentive to move stops, and `target_kl` the stop that ends the passes
+when the clip fails to hold. While unclipped, LR × `n_epochs` × minibatches
+*is* the displacement. The clip bounds the incentive, not the movement — a
+ratio pushed past 1 ± ε gets a zero gradient but is not pulled back (Ilyas et
+al. 2018; Engstrom et al. 2020; Wang et al. 2020) — so in a default run the de
+facto brake is `n_epochs` × LR. The optimum displacement falls over training;
+the LR schedule provides the fall, and a fixed epoch count inherits it.
+Neither granularity of a fixed-target stop is a steering knob. SB3's test is
+per minibatch (training stops when one minibatch's `approx_kl` exceeds 1.5 ×
+target), so it is selection-biased — a maximum over noisy minibatch estimates
+— and, because the per-minibatch KL falls with the LR anneal while the trip
+point stays fixed, it brakes early and opens late. A rollout-level test after
+each epoch keeps the epoch that crosses, so it pins the displacement at about
+1.7 × target at every stage and cancels the anneal. Hence the row: where
+rollouts are cheap there is no sample-efficiency motive to re-use one ten
+times, and on a sharp discrete policy one noisy minibatch can move a rare
+action's ratio from 1 to 5, so extra passes fit the rollout's advantage noise
+and drift the policy. The measurement behind the 2 (game2048, maskable PPO on
+4x4, 60M-step legs, 5 seeds, protocol funnel): the 10 / 0.02 recipe 160.4k;
+the test off with a fixed 2 passes 180.8k, above on 5 / 5 seeds; 1 / 3 / 4
+passes 177.8 / 160.5 / 139.6k; every rollout-level stop at a fixed target held
+1.66–1.78 × target and faded. That bracket varied the passes at one LR
+schedule, so it cannot separate "more passes" from "a larger step per
+rollout" — which is why a study searching both records `lr_x_n_epochs` on every
+trial beside the sampled values.
+
+**The valve statistics an L1 run reads**, so that "repeated truncation" is a
+number: per iteration, the passes actually run (the change in SB3's
+`train/n_updates`, which counts completed epochs — SB3 keeps that counter out
+of tensorboard, so a script that reads its valve there logs the delta itself),
+`train/approx_kl` (the last pass's minibatch mean), `train/clip_fraction`, the
+count of iterations with `approx_kl` above 0.1, and — where the script computes
+it — the rollout-level KL after the passes. Passes below `n_epochs` mean the
+stop tripped; which lever to move follows from whether it trips early (the
+step) or throughout (the passes).
+
 **Which knobs a tuning study opens follows this table.** `mdp_tuning`'s
 tiers are budget scopes ordered by how much the derivation above already knows:
 `core` corrects the knobs whose derived value is a real guess (`learning_rate`,
 `net_arch` width, `n_steps`, `ent_coef`, `gae_lambda` — the row with the widest
-measured spread), `breadth` opens what no row derives at all (`net_arch` depth,
-`n_epochs`, `batch_size`, `vf_coef`, `normalize_advantage`) plus the two knobs
-whose derivation is *bounded* rather than free — `gamma`, since γ > β is never
-sampled, and `norm_obs`, whose row states a prior neither branch of which is
-observable when it is made — and `all` adds what stays at its derived value
-unless asked for (`clip_init`, `max_grad_norm`, `norm_reward`). Membership
+measured spread — and `n_epochs`, whose row is a one-campaign prior),
+`breadth` opens what no row derives at all (`net_arch` depth, `batch_size`,
+`vf_coef`, `normalize_advantage`) plus the knobs whose derivation is *bounded*
+rather than free — `gamma`, since γ > β is never sampled; `norm_obs`, whose row
+states a prior neither branch of which is observable when it is made; and
+`target_kl`, the brake on the passes, which interacts with the learning rate
+`core` is already searching and whose "off with a fixed small `n_epochs`" is
+otherwise unreachable — and `all` adds what stays at its derived value unless
+asked for (`clip_init`, `max_grad_norm`, `norm_reward`, and the stop's
+granularity `kl_stop` ∈ {minibatch, epoch} where a script implements both).
+"Off" is sent as a target the stop cannot reach (1000), the one spelling every
+script receives the same way. Membership
 answers *what does the derivation still not know*, which is a different
 question from *which layer implements the knob* — so a tier spans layers, and
 the paragraph below the diagnosis rules says how to read a winner's level. Schedule *finals* are in no tier — §8.2's
@@ -2076,7 +2126,8 @@ open L2. Tuning (`mdp_tuning`) is the escalation the hp layer is searched from:
 it warm-starts from the script's `_L1_DERIVED` (§8.4) — the parser defaults
 where a script declares none — searches the
 `core` knob tier by default, and derives schedule finals — see its `--knobs`,
-`--fix`, `--beta`, `--episode-len` flags. A script that does not expose an
+`--fix`, `--beta`, `--episode-len` flags, and the per-study space overrides
+and reference trials at the end of this section. A script that does not expose an
 in-tier knob makes the study search a smaller space than it reports, so naming
 a tier explicitly turns that into a launch failure rather than a warning (§8.2
 tier 2).
@@ -2123,7 +2174,11 @@ both `--show-space` and the launch banner and recorded on the study. Rounding,
 not dropping, because dropping hands the knob to the sampler and puts trial 0 an
 unbounded distance from L1 (a 0 `ent_coef` becomes any value across seven
 decades), where a rounding step is bounded by the grid. Read the report: trial 0
-is then *L1 rounded to the grid*, and Δ(L2−L1) is measured against that.
+is then *L1 rounded to the grid*, and Δ(L2−L1) is measured against that. At
+the grid's *edge* the bound is the whole grid — 2 passes become 4, a clip of
+0.05 becomes 0.1 — which is what the overrides below are for: a study whose
+centre sits outside the default space widens the space rather than measuring
+its Δ from the edge.
 
 **A refusal is not a rounding error.** Three values are rejected outright rather
 than moved, because each is a signal that rounding would hide: a γ above β
@@ -2132,6 +2187,37 @@ than moved, because each is a signal that rounding would hide: a γ above β
 derived under a different T̄, so it is *stale* and wants re-deriving, not
 rounding up), and a CNN channel stack (a structure has no nearest neighbour).
 Those are sampled, and the study measures no delta against L1 for them.
+
+**The space's ranges are defaults, not constraints** (upstream #108). They
+are judgment made once per algorithm, right for the study they were written
+for — the first L2 study, around the derivation, by a campaign with no
+findings of its own. A campaign that has findings moves its centre with them
+(the table's "cites its own result and stays at L1"), and once that centre
+leaves a fixed radius the containment the space promises is gone. So a study
+may move the radius, when it is created: `--range KNOB=LO,HI` for the numeric
+knobs, `--choices KNOB=A,B,…` for the categoricals, `--derive DEST=FACTOR`
+for a schedule ratio (0 < factor ≤ 1; 1 holds a schedule flat — the normal
+case for a run continued from a checkpoint already on its floor, and the
+opposite of the *silent* flat schedule §8.2 guards). The overrides are recorded
+on the study (a joining worker refuses a flag that contradicts the record),
+named in `--show-space` and the launch banner, carried on every trial, and
+trial 0 is encoded against the overridden space. An override the study would
+not apply — on a knob it does not search — fails the launch, for the reason an
+unexposed in-tier knob does. The refusals above stay refusals: γ > β, an
+`n_steps` under the rollout floor, a minibatch above the rollout, a final above
+its init. A categorical list a study has already drawn from stays the study's
+list (optuna refuses a change within a study), so a resumed study keeps the
+list it started on even after the default moves.
+
+**A study can carry reference trials.** `--enqueue KNOB=V,…` enqueues a named
+configuration when the study is created — after trial 0, or *as* trial 0 with
+`--no-warm-start`, for a continuation whose incumbent is not the script's L1 —
+and scores it like any trial, so the study has anchors on its own scale (the
+campaign's old recipe, its current leader). A reference is held to a stricter
+rule than the warm start: it names every knob the study searches, only those,
+and sits **exactly** on the space. Rounding suits the L1 centre, which is a
+prior; a reference is a measured recipe, and a rounded one is a different
+recipe.
 
 ---
 

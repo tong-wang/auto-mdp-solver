@@ -131,11 +131,11 @@ def _readiness(capsys, dests: dict, tier: str = "core") -> str:
 
 
 L1 = {"learning_rate": 3e-4, "net_arch": [64, 64], "n_steps": 2048,
-      "ent_coef": 0.005, "gae_lambda": 0.95}
+      "ent_coef": 0.005, "gae_lambda": 0.95, "n_epochs": 2}
 
 
 def test_a_ready_domain_reports_every_tier_open_and_trial_0_on_centre(capsys):
-    out = _readiness(capsys, {**L1, "n_epochs": 10, "batch_size": 256,
+    out = _readiness(capsys, {**L1, "batch_size": 256, "target_kl": 0.02,
                               "vf_coef": 0.5, "gamma": 1.0,
                               "clip_init": 0.2, "max_grad_norm": 0.5,
                               # the wrapper pair is optional; PPO's own

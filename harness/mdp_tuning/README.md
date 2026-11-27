@@ -12,15 +12,17 @@ knobs, which values). This harness removes that judgment in three ways:
 
 1. **Algorithm-level search space** (`spaces.py`): broad, RL-Baselines3-Zoo
    style ranges over PPO's knobs, defined once for *all* domains. Judgment
-   about ranges is made once per algorithm, not per problem. Knobs are grouped
+   about ranges is made once per algorithm, not per problem — as the
+   **default**: a study can move it (below). Knobs are grouped
    into three budget tiers by how much spec §8.6's L1 derivation already knows:
    `core` corrects the knobs whose derived value is a real guess
-   (`learning_rate`, `net_arch` width, `n_steps`, `ent_coef`, `gae_lambda`),
-   `breadth` opens what the derivation does not produce (`net_arch` depth,
-   `n_epochs`, `batch_size`, `vf_coef`, `gamma`), and `all` adds the frozen
-   pair (`clip_init`, `max_grad_norm`). Schedule finals are never tuned —
-   `lr_final` and `clip_final` are derived from the tuned inits (§8.2), so a
-   schedule cannot invert.
+   (`learning_rate`, `net_arch` width, `n_steps`, `ent_coef`, `gae_lambda`,
+   `n_epochs`), `breadth` opens what the derivation does not produce or only
+   bounds (`net_arch` depth, `batch_size`, `vf_coef`, `gamma`, `norm_obs`,
+   `normalize_advantage`, `target_kl`), and `all` adds the frozen ones
+   (`clip_init`, `max_grad_norm`, `norm_reward`, and `kl_stop` where a script
+   exposes it). Schedule finals are never tuned — `lr_final` and `clip_final`
+   are derived from the tuned inits (§8.2), so a schedule cannot invert.
 2. **CLI introspection**: the spec mandates `_build_arg_parser()` in every
    train/eval script (§8.2), so the harness imports the domain's scripts,
    reads their real CLIs, and tunes exactly the knobs the domain exposes —
@@ -85,6 +87,61 @@ read as a Δ(L2−L1) it did not measure. Values the space refuses *on purpose* 
 γ > β, an `n_steps` under the rollout floor, a channel stack — are not rounded;
 they are signals, and they still skip.
 
+**The space a study draws from.** The defaults are the space below, with
+one that follows the domain: `batch_size` tops out at rollout/8 (spec §8.6's
+band) of the largest rollout a trial can have, never below 512.
+
+| knob | default | how drawn |
+|---|---|---|
+| `learning_rate` | 1e-5 … 3e-3 | log |
+| `ent_coef` | 1e-8 … 0.1 | log |
+| `vf_coef` | 0.2 … 1.0 | uniform |
+| `gae_lambda` | 0.8 … 0.9995 | log of 1−λ |
+| `n_steps` | 256 … 4096 (raised by the rollout floor) | 2^k |
+| `batch_size` | 32 … max(512, rollout/8), capped at the trial's rollout | 2^k |
+| `net_arch` | width 32 … 256 × depth 2 … 4 (depth at `breadth`) | 2^k |
+| `n_epochs` | {1, 2, 3, 4, 10} | choice |
+| `target_kl` | {0.01, 0.02, 0.03, 0.05, off} — off is sent as 1000, which never trips | choice |
+| `clip_init` | {0.1, 0.2, 0.3, 0.4} | choice |
+| `max_grad_norm` | {0.3, 0.5, 1, 5} | choice |
+| `kl_stop` | {minibatch, epoch} | choice |
+| `lr_final`, `clip_final` | `learning_rate` × 0.1, `clip_init` × 0.25 | derived |
+
+A campaign whose own findings have moved its centre past those ranges moves
+them for one study, when it creates it (upstream #108):
+
+```bash
+python -m mdp_tuning <domain> -s <scenario> --knobs all \
+    --range batch_size=512,16384 --range learning_rate=1e-6,3e-4 \
+    --choices n_epochs=1,2,4,8 --choices clip_init=0.05,0.1,0.2 \
+    --derive lr_final=1 --derive clip_final=1 --show-space
+```
+
+`--range KNOB=LO,HI` takes the numeric knobs (powers of two for `n_steps`,
+`batch_size` and the `net_arch` width), `--choices KNOB=A,B,…` the
+categoricals (`target_kl` takes `off`), `--derive DEST=FACTOR` a schedule
+ratio in (0, 1] — 1 holds the schedule flat, above 1 is refused. The overrides
+go on the study record (a joining worker refuses a flag that contradicts it),
+on every trial (`space_overrides`), in `--show-space` and in the launch banner
+(`OVERRIDDEN batch_size 32..2048 -> 512..16384`), and trial 0 is encoded
+against the overridden space. An override on a knob the study does not search
+fails the launch. γ's range is not overridable — γ > β stays a refusal, as do
+an `n_steps` under the rollout floor and a minibatch above the rollout. A
+categorical a study has already drawn from keeps its list (optuna refuses a
+change within a study, on the first suggest): a study resumed after a default
+list moved reports it as `KEPT` and goes on with its own, and a `--choices`
+that contradicts it is refused at launch.
+
+**Reference trials.** `--enqueue KNOB=V,KNOB=V,…` (repeatable) enqueues a
+named configuration when the study is created, after trial 0 — or as trial 0
+with `--no-warm-start`, for a continuation whose incumbent is not the script's
+L1 — and scores it like any trial; its row carries `reference`. A reference
+names every knob the study searches, only those, and must sit exactly on the
+space: a value the space would round is refused, since a rounded recipe is a
+different one. List values keep their commas (`net_arch=256,256,n_epochs=2`).
+Each trial also records `lr_x_n_epochs`, the share of the displacement per
+rollout (§8.6) that the two knobs confound when a study searches both.
+
 **Parallel workers.** Several workers on one study (same `--study-name` and
 `--storage`, different `--seed`) share the table, and TPE models its COMPLETE
 rows only: every worker that draws against the same completed rows fits the
@@ -125,9 +182,10 @@ done
 ```
 
 The launch that creates the study **records its settings on the study** —
-scenario, knob tier, `--fix`, `--train-arg` / `--eval-arg`,
-`--total-timesteps`, `--eval-seeds`, metric, `--constant-liar`, N, the FAIL
-cap — and its `--seed` as the study's **seed base: trial n trains on
+scenario, knob tier, `--fix`, `--train-arg` / `--eval-arg`, the space
+overrides and reference trials, `--total-timesteps`, `--eval-seeds`, metric,
+`--constant-liar`, N, the FAIL cap — and its `--seed` as the study's **seed
+base: trial n trains on
 `base + n`**, whichever worker runs it. A later worker takes the record's
 settings and refuses a flag that contradicts it; its own `--seed` seeds only
 its sampler. Every trial records its training seed and where it ran (host, pid,

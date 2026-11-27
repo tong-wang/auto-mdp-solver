@@ -34,7 +34,10 @@ from mdp_tuning.driver import (
     DomainScripts, EVAL_SEEDS_DESTS, build_cmd, load_domain, parse_overrides,
     resolve_metric, resolve_model, run_logged, tsv_column_means,
 )
-from mdp_tuning.spaces import OPTIONAL_KNOBS, SPACES
+from mdp_tuning.spaces import (
+    OPTIONAL_KNOBS, SPACES, TARGET_KL_OFF, Bounds, canonical_overrides,
+    describe_axis, describe_change,
+)
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -66,6 +69,38 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                         "tuning it (repeatable, spec §8.6) — the forced-move "
                         "lock; use --train-arg KEY=VALUE to pin at some other "
                         "value")
+    p.add_argument("--range", action="append", default=[],
+                   metavar="KNOB=LO,HI",
+                   help="replace a numeric knob's range for this study "
+                        "(repeatable): learning_rate, ent_coef, vf_coef, "
+                        "gae_lambda, n_steps, batch_size, net_arch (its width; "
+                        "powers of two for the last four). Set when the study "
+                        "is created and recorded on it; the defaults are "
+                        "recommendations, not constraints (upstream #108)")
+    p.add_argument("--choices", action="append", default=[],
+                   metavar="KNOB=A,B,...",
+                   help="replace a categorical knob's list for this study "
+                        "(repeatable): n_epochs, clip_init, max_grad_norm, "
+                        "target_kl ('off' = a stop that never trips), kl_stop, "
+                        "embed_dim, features_dim. Fixed when the study first "
+                        "draws it — optuna refuses a categorical whose list "
+                        "changes")
+    p.add_argument("--derive", action="append", default=[],
+                   metavar="DEST=FACTOR",
+                   help="change a schedule ratio for this study (repeatable): "
+                        "lr_final, clip_final = the tuned init x FACTOR, "
+                        "0 < FACTOR <= 1; 1 holds the schedule flat, and a "
+                        "factor above 1 is refused since it inverts it")
+    p.add_argument("--enqueue", action="append", default=[],
+                   metavar="KNOB=V,KNOB=V,...",
+                   help="a reference trial enqueued when the study is created "
+                        "and scored like any other (repeatable, in order, "
+                        "after the L1 warm start; with --no-warm-start the "
+                        "first one is trial 0). It names every knob the study "
+                        "searches and must sit exactly on the study's space — "
+                        "a rounded reference is refused, not moved. List "
+                        "values (net_arch) are comma-separated too: "
+                        "net_arch=256,256,n_epochs=2")
     p.add_argument("--beta", default=1.0, type=float,
                    help="problem discount factor (objective.discount_factor): "
                         "gamma is searched in (beta-0.05, beta], beta reachable; "
@@ -168,7 +203,23 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    args = _build_arg_parser().parse_args(argv)
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+    # the three space overrides, validated and put in the one spelling a study
+    # records — a joining worker compares its flags against the record, and
+    # "5e2" must not contradict "512"
+    space = SPACES[args.algo]
+    if args.range or args.choices or args.derive:
+        if space.parse_overrides is None:
+            parser.error(f"the {args.algo} space takes no --range/--choices/"
+                         f"--derive overrides")
+        try:
+            parsed = space.parse_overrides(args.range, args.choices, args.derive)
+        except ValueError as err:
+            parser.error(str(err))
+        canon = canonical_overrides(parsed)
+        args.range, args.choices, args.derive = (
+            canon["range"], canon["choices"], canon["derive"])
     # "core" is the default tier, but a *request* for a tier is a different
     # thing from falling into one, and only the request can be betrayed by a
     # missing dest — so the sentinel is resolved here rather than by argparse.
@@ -293,7 +344,10 @@ def unmatched_knobs(scripts: DomainScripts, algo: str, tier: str) -> list[str]:
 
 def show_space(scripts: DomainScripts, algo: str, tier: str = "all",
                pinned: set[str] = frozenset(),
-               locked: set[str] = frozenset()) -> None:
+               locked: set[str] = frozenset(),
+               args: argparse.Namespace | None = None,
+               bounds: Bounds | None = None,
+               fixed_train: dict | None = None) -> None:
     space = SPACES[algo]
     tier_knobs = space.tiers.get(tier, space.knobs)
     tunable = [k for k in tier_knobs
@@ -322,6 +376,8 @@ def show_space(scripts: DomainScripts, algo: str, tier: str = "all",
     if skipped:
         print(f"skipped  ({len(skipped)}): {', '.join(skipped)} "
               "(not exposed by the train script)")
+    if args is not None and bounds is not None:
+        print_space(scripts, args, bounds, set(tunable), fixed_train or {})
     rot = unmatched_knobs(scripts, algo, tier)
     if rot:
         print(f"WARNING: in-tier knob(s) with no matching train-script flag: "
@@ -346,7 +402,9 @@ def report_readiness(scripts: DomainScripts, args: argparse.Namespace) -> None:
 
     if space.encode is None:
         return
-    tunable = resolve_tunable(scripts, args, {})
+    fixed_train = _pins(scripts, args)
+    tunable = resolve_tunable(scripts, args, fixed_train)
+    bounds = resolve_bounds(scripts, args)
     promoted = promoted_knobs(scripts)
     if promoted:
         detail = "; ".join(
@@ -360,7 +418,12 @@ def report_readiness(scripts: DomainScripts, args: argparse.Namespace) -> None:
               f"a hand-run of {scripts.train_script.name} without those flags "
               f"is a different configuration (§8.4)")
     enq, skipped, snapped = space.encode(l1_defaults(scripts, tunable),
-                                         **sample_kwargs_for(scripts, args))
+                                         **sample_kwargs_for(scripts, args),
+                                         bounds=bounds)
+    trial0 = trial0_config(scripts, args, bounds, enq, tunable, skipped,
+                           fixed_train)
+    if trial0:
+        print(f"trial 0    : {_cfg_line(trial0)}")
     if not skipped and not snapped:
         print(f"warm start : trial 0 = the L1 centre ({len(enq)} knobs encoded)")
         return
@@ -374,6 +437,26 @@ def report_readiness(scripts: DomainScripts, args: argparse.Namespace) -> None:
                            for k in sorted(skipped))
         print(f"warm start : trial 0 is NOT the L1 centre — the space refuses "
               f"{detail} outright, so it is sampled instead")
+
+
+def _cfg_line(cfg: dict) -> str:
+    """A trial configuration on one line, the KL stop's "off" spelled out."""
+    def show(k, v):
+        if k == "target_kl" and isinstance(v, (int, float)) and v >= TARGET_KL_OFF:
+            return f"off({v:g})"
+        return f"{v:g}" if isinstance(v, float) else str(v)
+    return ", ".join(f"{k}={show(k, v)}" for k, v in sorted(cfg.items()))
+
+
+def step_budget(assign: dict) -> float | None:
+    """learning_rate × n_epochs of one trial's assignment — the part of how
+    far a rollout can move the policy (§8.6, the displacement per rollout)
+    that two knobs share, so a study that searches both can confound them.
+    ``None`` when the script does not take both."""
+    try:
+        return float(assign["learning_rate"]) * float(assign["n_epochs"])
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def print_summary(study: optuna.Study, top: int = 5,
@@ -390,8 +473,11 @@ def print_summary(study: optuna.Study, top: int = 5,
     done.sort(key=lambda t: t.value, reverse=reverse)
     print(f"\n=== {study.study_name}: {len(done)} completed trials; top {top} ===")
     for t in done[:top]:
+        lr_ep = t.user_attrs.get("lr_x_n_epochs")
         print(f"  trial {t.number:3d}  value={t.value:.4f}  "
-              f"cfg={t.user_attrs.get('cfg', '?')}")
+              + (f"lr*n_epochs={lr_ep:.3g}  " if isinstance(lr_ep, (int, float))
+                 else "")
+              + f"cfg={t.user_attrs.get('cfg', '?')}")
     best = done[0]
     # the winner's full recorded eval row, name-blind: the study's objective
     # is one column of it, and a block-portable column (a regret, a ratio)
@@ -434,8 +520,10 @@ def resolve_tunable(scripts: DomainScripts, args: argparse.Namespace,
 def sample_kwargs_for(scripts: DomainScripts,
                       args: argparse.Namespace) -> dict[str, object]:
     """Domain-context kwargs for the sampler (SOLVE_LEVELS_PLAN §3.4):
-    structural n_envs from the script default, and the rollout-episode floor
-    translated into a per-env n_steps lower bound."""
+    structural n_envs from the script default, the rollout-episode floor
+    translated into a per-env n_steps lower bound, and — where n_steps is not
+    searched — the n_steps every trial runs, since the rollout it makes is
+    what caps a minibatch and sets batch_size's default top (rollout/8)."""
     n_envs_spec = scripts.train_args.get("n_envs")
     n_envs = int(n_envs_spec.default) if n_envs_spec and n_envs_spec.default else 1
     min_n_steps = None
@@ -449,7 +537,286 @@ def sample_kwargs_for(scripts: DomainScripts,
                          if isinstance(default_arch, (list, tuple)) and default_arch
                          else 2)
     return {"n_envs": n_envs, "min_n_steps": min_n_steps, "beta": args.beta,
-            "tier": args.knobs, "net_depth_default": net_depth_default}
+            "tier": args.knobs, "net_depth_default": net_depth_default,
+            "n_steps_fixed": _fixed_n_steps(scripts, args)}
+
+
+def _pins(scripts: DomainScripts, args: argparse.Namespace) -> dict:
+    return parse_overrides(getattr(args, "train_arg", []) or [],
+                           scripts.train_args, "train")
+
+
+def _fixed_n_steps(scripts: DomainScripts, args: argparse.Namespace) -> int | None:
+    """The n_steps every trial runs when the study does not search it — the
+    ``--train-arg`` pin, else the derivation, else the parser default — or
+    ``None`` when it is searched (or unknowable)."""
+    if "n_steps" not in scripts.train_args:
+        return None
+    pins = _pins(scripts, args)
+    if "n_steps" in resolve_tunable(scripts, args, pins):
+        return None
+    value = pins.get("n_steps", scripts.l1_derived.get(
+        "n_steps", scripts.train_args["n_steps"].default))
+    try:
+        return int(float(value)) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def overrides_of(args: argparse.Namespace) -> dict:
+    """The study's space overrides, parsed from their recorded spelling."""
+    space = SPACES[args.algo]
+    flags = [getattr(args, f, []) or [] for f in ("range", "choices", "derive")]
+    if not any(flags) or space.parse_overrides is None:
+        return {}
+    return space.parse_overrides(*flags)
+
+
+def stored_choices(study: optuna.Study | None) -> dict[str, tuple]:
+    """Each categorical list the study's own trials were drawn on.
+
+    optuna keys a categorical by its ordered choices and refuses a different
+    list for the same name anywhere in a study ("CategoricalDistribution does
+    not support dynamic value space"), so these — not today's defaults — are
+    the lists a study that already holds trials can still draw from."""
+    out: dict[str, tuple] = {}
+    if study is None:
+        return out
+    for t in study.get_trials(deepcopy=False):
+        for name, dist in t.distributions.items():
+            if (name not in out and isinstance(
+                    dist, optuna.distributions.CategoricalDistribution)):
+                out[name] = tuple(dist.choices)
+    return out
+
+
+def resolve_bounds(scripts: DomainScripts, args: argparse.Namespace,
+                   study: optuna.Study | None = None) -> Bounds | None:
+    """The study's resolved space: defaults, its overrides, and — for a study
+    that already holds trials — the categorical lists it was drawn on.
+
+    A list the study holds that differs from today's *default* is kept: the
+    study resumes on it, and every report names it. One that differs from an
+    *override* is refused here, before a trial is spent finding out — the
+    first suggest would otherwise fail every trial with optuna's error."""
+    space = SPACES[args.algo]
+    if space.bounds is None:
+        return None
+    bounds = space.bounds(**sample_kwargs_for(scripts, args),
+                          overrides=overrides_of(args))
+    stored = stored_choices(study)
+    conflicts = bounds.stored_conflicts(stored)
+    if conflicts:
+        detail = "; ".join(describe_change(k, c) for k, c in sorted(conflicts.items()))
+        raise SystemExit(
+            f"FATAL: --choices asks for a list this study cannot draw from — "
+            f"{detail} (the study's own list first). optuna fixes a "
+            f"categorical's choices the first time a study draws it: drop the "
+            f"--choices to resume on the study's list, or start a new study")
+    return bounds.with_stored(stored)
+
+
+def inert_overrides(scripts: DomainScripts, args: argparse.Namespace,
+                    fixed_train: dict, bounds: Bounds | None) -> list[str]:
+    """Overrides that would change nothing this study does: a knob the study
+    does not search (out of tier, pinned, --fix'd, or not exposed), or a
+    schedule ratio whose init is not searched or whose final the script does
+    not expose or the operator pinned."""
+    if bounds is None or not bounds.overridden:
+        return []
+    tunable = resolve_tunable(scripts, args, fixed_train)
+    out = []
+    for knob in sorted(bounds.overridden):
+        if knob in bounds.derived:
+            src = bounds.derived[knob][0]
+            if (src not in tunable or knob not in scripts.train_args
+                    or knob in fixed_train):
+                out.append(f"--derive {knob} ({src} is not searched, or "
+                           f"{knob} is pinned or not exposed)")
+        elif knob not in tunable:
+            out.append(f"{knob} (not searched in this study)")
+    return out
+
+
+def check_overrides(scripts: DomainScripts, args: argparse.Namespace,
+                    fixed_train: dict, bounds: Bounds | None) -> None:
+    """An override the study cannot apply is refused at launch, for the reason
+    a missing in-tier dest is: the record would say the space was moved, and
+    nothing downstream could tell that it was not."""
+    inert = inert_overrides(scripts, args, fixed_train, bounds)
+    if inert:
+        raise SystemExit(
+            f"FATAL: space override(s) this study would not apply — "
+            f"{'; '.join(inert)}. Open the knob's tier (--knobs), drop its "
+            f"--fix / --train-arg pin, or drop the override. (--show-space "
+            f"lists the resolved space without launching.)")
+
+
+def derive_finals(cfg: dict, bounds: Bounds | None, scripts: DomainScripts,
+                  fixed_train: dict, space) -> dict:
+    """One-DOF schedule pairs: each exposed, unpinned final derived from its
+    sampled init, so a schedule can never invert (factor <= 1)."""
+    derived = bounds.derived if bounds is not None else space.derived
+    for dest, (src, factor) in derived.items():
+        if src in cfg and dest in scripts.train_args and dest not in fixed_train:
+            # twelve significant figures, not ten decimal places: a learning
+            # rate near 1e-5 kept five digits that way, and a flat schedule
+            # (factor 1) came out a hair below its own init
+            cfg[dest] = float(f"{cfg[src] * factor:.12g}")
+    return cfg
+
+
+def print_space(scripts: DomainScripts, args: argparse.Namespace,
+                bounds: Bounds | None, tunable: set[str],
+                fixed_train: dict) -> None:
+    """The resolved axes of every searched knob and derived final, with each
+    override and each kept list named — the space a trial is drawn from, which
+    a knob list alone does not say once a study can move it."""
+    if bounds is None:
+        return
+    space = SPACES[args.algo]
+    rows = [k for k in space.knobs if k in tunable and describe_axis(bounds, k)]
+    rows += [d for d, (src, _) in bounds.derived.items()
+             if src in tunable and d in scripts.train_args and d not in fixed_train]
+    for i, k in enumerate(rows):
+        lead = "space    :" if i == 0 else "          "
+        mark = "  OVERRIDDEN" if k in bounds.overridden else (
+            "  KEPT" if k in bounds.kept else "")
+        print(f"{lead} {k} {describe_axis(bounds, k)}{mark}")
+    for k, change in sorted(bounds.overridden.items()):
+        print(f"OVERRIDDEN {describe_change(k, change)}")
+    for k, change in sorted(bounds.kept.items()):
+        print(f"KEPT       {describe_change(k, change)} — the study was drawn on "
+              f"this list, and optuna fixes a categorical's choices within a "
+              f"study")
+    for line in inert_overrides(scripts, args, fixed_train, bounds):
+        print(f"WARNING: override not applied: {line}")
+
+
+def trial0_config(scripts: DomainScripts, args: argparse.Namespace,
+                  bounds: Bounds | None, enq: dict, tunable: set[str],
+                  skipped: list[str], fixed_train: dict) -> dict:
+    """Trial 0 as the train script will receive it: the enqueued params
+    decoded through the study's own space, schedule finals derived."""
+    space = SPACES[args.algo]
+    kw = sample_kwargs_for(scripts, args)
+    try:
+        cfg = space.sample(optuna.trial.FixedTrial(enq),
+                           tunable - set(skipped), **kw, bounds=bounds)
+    except (TypeError, ValueError):
+        return {}
+    return derive_finals(cfg, bounds, scripts, fixed_train, space)
+
+
+_LIST_KNOBS = ("net_arch", "channels")
+
+
+def _point_value(knob: str, text: str):
+    """One ``--enqueue`` value, typed the way the sampler would produce it."""
+    from mdp_tuning.driver import _BOOL_WORDS
+    from mdp_tuning.spaces import BOOL_KNOBS
+    text = text.strip()
+    if knob in _LIST_KNOBS:
+        return tuple(int(float(v)) for v in text.split(","))
+    if knob in BOOL_KNOBS:
+        if text.lower() not in _BOOL_WORDS:
+            raise ValueError(f"{knob} is a boolean, got {text!r}")
+        return _BOOL_WORDS[text.lower()]
+    if knob == "kl_stop":
+        return text
+    if knob == "target_kl" and text.lower() == "off":
+        return TARGET_KL_OFF
+    try:
+        return float(text)
+    except ValueError:
+        raise ValueError(f"{knob}={text!r} is not a number") from None
+
+
+def parse_point(spec: str, knobs: tuple[str, ...]) -> dict:
+    """``learning_rate=3e-5,batch_size=2048,net_arch=256,256`` → a config.
+
+    Pairs split at a comma that starts a new ``KNOB=``, so a list value keeps
+    its own commas."""
+    import re
+    out: dict[str, object] = {}
+    for pair in re.split(r",(?=\s*[A-Za-z_][A-Za-z0-9_]*\s*=)", spec):
+        key, sep, value = pair.partition("=")
+        key = key.strip()
+        if not sep or not value.strip():
+            raise ValueError(f"--enqueue expects KNOB=VALUE pairs, got {pair!r}")
+        if key not in knobs:
+            raise ValueError(f"--enqueue {key}: not a knob of this space; "
+                             f"known: {sorted(knobs)}")
+        if key in out:
+            raise ValueError(f"--enqueue {key} given twice")
+        out[key] = _point_value(key, value)
+    return out
+
+
+def reference_trials(scripts: DomainScripts, args: argparse.Namespace,
+                     bounds: Bounds | None, fixed_train: dict
+                     ) -> list[tuple[dict, dict, str]]:
+    """The study's ``--enqueue`` trials as ``(params, config, spec)``, or a
+    refusal naming what is wrong — checked before the study exists.
+
+    A reference trial is an anchor on the study's own scale (a campaign's old
+    recipe, its current leader), so it is held to a stricter rule than the
+    warm start: it names **every** knob the study searches (an unnamed one
+    would be sampled, and the anchor would move), it names only knobs the
+    study searches (a pinned one is set by its pin, not by the trial), and it
+    must sit **exactly** on the study's space. Rounding is right for the L1
+    centre, where the derivation is a prior; a reference is a measured
+    configuration, and a rounded one is a different recipe."""
+    specs = list(getattr(args, "enqueue", []) or [])
+    space = SPACES[args.algo]
+    if not specs:
+        return []
+    if space.encode is None:
+        raise SystemExit(f"FATAL: the {args.algo} space cannot encode a "
+                         f"reference trial (--enqueue)")
+    tunable = resolve_tunable(scripts, args, fixed_train)
+    kw = sample_kwargs_for(scripts, args)
+    out = []
+    for i, spec in enumerate(specs, 1):
+        where = f"--enqueue #{i} ({spec})"
+        try:
+            cfg = parse_point(spec, space.knobs)
+        except ValueError as err:
+            raise SystemExit(f"FATAL: {where}: {err}")
+        extra = sorted(set(cfg) - tunable)
+        missing = sorted(tunable - set(cfg))
+        if extra:
+            raise SystemExit(
+                f"FATAL: {where} names {', '.join(extra)}, which this study does "
+                f"not search — a pinned or out-of-tier knob is set by the "
+                f"study, not by its trials (--train-arg pins it for every "
+                f"trial)")
+        if missing:
+            raise SystemExit(
+                f"FATAL: {where} does not name {', '.join(missing)}, which this "
+                f"study searches — an unnamed knob would be sampled and the "
+                f"reference would not be the configuration it names")
+        params, skipped, snapped = space.encode(cfg, **kw, bounds=bounds)
+        if skipped or snapped:
+            off = [f"{k} {a!r}->{u!r}" for k, (a, u) in sorted(snapped.items())]
+            off += [f"{k}={cfg[k]!r} refused" for k in sorted(skipped)]
+            raise SystemExit(
+                f"FATAL: {where} is not on this study's space — "
+                f"{'; '.join(off)}. Widen the space (--range / --choices) so it "
+                f"contains the reference, or name the value it has")
+        decoded = trial0_config(scripts, args, bounds, params, tunable, [],
+                                fixed_train)
+        out.append((params, decoded, spec))
+    return out
+
+
+def enqueue_references(study: optuna.Study, refs: list[tuple[dict, dict, str]]
+                       ) -> None:
+    """Enqueue the reference trials on a study being created, each marked
+    with the spec it came from so its row is findable in the table."""
+    for i, (params, cfg, spec) in enumerate(refs, 1):
+        study.enqueue_trial(params, user_attrs={"reference": spec})
+        print(f"reference: enqueued #{i} — {_cfg_line(cfg)}")
 
 
 def train_assignment(scripts: DomainScripts, args: argparse.Namespace,
@@ -515,9 +882,10 @@ def crash_state(trial: optuna.Trial, err: Exception) -> optuna.trial.TrialState:
 
 def make_objective(scripts: DomainScripts, args: argparse.Namespace,
                    scenario: str, study_dir: Path,
-                   fixed_train: dict, fixed_eval: dict):
+                   fixed_train: dict, fixed_eval: dict,
+                   bounds: Bounds | None = None):
     draw, run = make_trial(scripts, args, scenario, study_dir,
-                           fixed_train, fixed_eval)
+                           fixed_train, fixed_eval, bounds=bounds)
 
     def objective(trial: optuna.Trial) -> float:
         return run(trial, draw(trial))
@@ -528,7 +896,7 @@ def make_objective(scripts: DomainScripts, args: argparse.Namespace,
 def make_trial(scripts: DomainScripts, args: argparse.Namespace,
                scenario: str, study_dir: Path,
                fixed_train: dict, fixed_eval: dict,
-               train_seed=None):
+               train_seed=None, bounds: Bounds | None = None):
     """One trial as two steps: ``draw(trial) -> cfg``, then ``run(trial, cfg)
     -> value``.
 
@@ -537,11 +905,18 @@ def make_trial(scripts: DomainScripts, args: argparse.Namespace,
     ``study.ask()``, so a lock released after the ask would let the next
     worker draw against a RUNNING row with no parameters yet — and the
     constant liar would have nothing to repel it from. ``train_seed(trial)``
-    gives the trial's training seed when the study derives one.
+    gives the trial's training seed when the study derives one. ``bounds`` is
+    the study's resolved space (:func:`resolve_bounds`), the defaults when
+    omitted.
     """
     space = SPACES[args.algo]
     tunable = resolve_tunable(scripts, args, fixed_train)
     sample_kw = sample_kwargs_for(scripts, args)
+    if bounds is None:
+        bounds = resolve_bounds(scripts, args)
+    overrides = {f: list(getattr(args, f, []) or [])
+                 for f in ("range", "choices", "derive")
+                 if getattr(args, f, None)}
     # a derivation the CLI cannot express fails identically on every trial, so
     # it fails here rather than spending the whole budget proving it
     try:
@@ -553,13 +928,16 @@ def make_trial(scripts: DomainScripts, args: argparse.Namespace,
             f"cannot carry, so no trial can run the derivation — {err}")
 
     def draw(trial: optuna.Trial) -> dict:
-        cfg = space.sample(trial, tunable, **sample_kw)
+        cfg = space.sample(trial, tunable, **sample_kw, bounds=bounds)
         # one-DOF schedule pairs: finals derived from the tuned init, so a
-        # schedule can never invert (lr_final=lr/10, clip_final=clip_init/4)
-        for dest, (src, factor) in space.derived.items():
-            if src in cfg and dest in scripts.train_args and dest not in fixed_train:
-                cfg[dest] = round(cfg[src] * factor, 10)
+        # schedule can never invert (lr_final=lr/10, clip_final=clip_init/4,
+        # or the study's own --derive factor, never above 1)
+        derive_finals(cfg, bounds, scripts, fixed_train, space)
         trial.set_user_attr("cfg", str(cfg))
+        # the space this row was drawn from, on the row itself: a trial read
+        # out of the table on its own says which bounds it came from
+        if overrides:
+            trial.set_user_attr("space_overrides", overrides)
         return cfg
 
     def run(trial: optuna.Trial, cfg: dict) -> float:
@@ -574,6 +952,9 @@ def make_trial(scripts: DomainScripts, args: argparse.Namespace,
                                         fixed_train, cfg, seed=seed)
         if "seed" in train_assign:
             trial.set_user_attr("train_seed", train_assign["seed"])
+        budget = step_budget(train_assign)
+        if budget is not None:
+            trial.set_user_attr("lr_x_n_epochs", budget)
         try:
             run_logged(build_cmd(scripts.train_script, scripts.train_args, train_assign),
                        trial_dir / "train.log", scripts.directory)
@@ -699,18 +1080,23 @@ def open_storage(spec: str):
 
 
 def warm_start(study: optuna.Study, scripts: DomainScripts,
-               args: argparse.Namespace, fixed_train: dict) -> None:
+               args: argparse.Namespace, fixed_train: dict,
+               bounds: Bounds | None = None) -> None:
     """Enqueue trial 0 = the L1 centre on an empty study.
 
     SOLVE_LEVELS_PLAN §3.6: trial 0 = the derived value of every tunable knob
     (§8.4's _L1_DERIVED, the script's defaults where it declares none). The
-    study then directly measures what tuning adds over L1.
+    study then directly measures what tuning adds over L1. It is encoded
+    against the study's own space, so a centre the study's overrides make
+    representable is enqueued exactly.
     """
     space = SPACES[args.algo]
     if not (args.warm_start and space.encode is not None and not study.trials):
         return
     tunable = resolve_tunable(scripts, args, fixed_train)
     sample_kw = sample_kwargs_for(scripts, args)
+    if bounds is None:
+        bounds = resolve_bounds(scripts, args, study)
     # one reader for the centre, shared with --show-space: a readiness
     # report that answers a different question from the launch it predicts
     # is worse than no report
@@ -729,13 +1115,17 @@ def warm_start(study: optuna.Study, scripts: DomainScripts,
                   f"default {default!r} — {mark}")
         study.set_user_attr("l1_promoted",
                             {k: [repr(d), repr(f)] for k, (d, f) in promoted.items()})
-    enq, skipped, snapped = space.encode(defaults, **sample_kw)
+    enq, skipped, snapped = space.encode(defaults, **sample_kw, bounds=bounds)
     if enq:
         source = ("_L1_DERIVED" if scripts.l1_derived
                   else "train-script defaults")
         study.enqueue_trial(enq)
         print(f"warm start: enqueued trial 0 = the L1 centre from {source} "
               f"({', '.join(sorted(enq))})")
+        trial0 = trial0_config(scripts, args, bounds, enq, tunable, skipped,
+                               fixed_train)
+        if trial0:
+            print(f"           trial 0 trains on {_cfg_line(trial0)}")
     # trial 0 is supposed to BE the L1 centre, which is what makes Δ(L2−L1)
     # readable off the study — so any distance from it is stated, and
     # recorded on the study so the record outlives this console.
@@ -804,8 +1194,15 @@ def main() -> None:
     scripts = load_domain(domain_dir, algo=args.algo)
 
     if args.show_space:
-        show_space(scripts, args.algo, tier=args.knobs, locked=set(args.fix))
+        fixed_train = _pins(scripts, args)
+        show_space(scripts, args.algo, tier=args.knobs,
+                   pinned=set(fixed_train), locked=set(args.fix), args=args,
+                   bounds=resolve_bounds(scripts, args),
+                   fixed_train=fixed_train)
         report_readiness(scripts, args)
+        for i, (_, cfg, _) in enumerate(reference_trials(
+                scripts, args, resolve_bounds(scripts, args), fixed_train), 1):
+            print(f"reference  : #{i} {_cfg_line(cfg)}")
         return
 
     scenario = args.scenario_name or str(scripts.train_args["scenario_name"].default)
@@ -862,6 +1259,9 @@ def run_per_worker(args: argparse.Namespace, scripts: DomainScripts,
     study_dir = tuning_root / study_name
     study_dir.mkdir(parents=True, exist_ok=True)
 
+    check_overrides(scripts, args, fixed_train, resolve_bounds(scripts, args))
+    refs = reference_trials(scripts, args, resolve_bounds(scripts, args),
+                            fixed_train)
     study = optuna.create_study(
         study_name=study_name,
         storage=storage,
@@ -869,6 +1269,13 @@ def run_per_worker(args: argparse.Namespace, scripts: DomainScripts,
         sampler=make_sampler(args.seed, args.constant_liar),
         load_if_exists=True,
     )
+    bounds = resolve_bounds(scripts, args, study)
+    if not study.trials and bounds is not None and bounds.overridden:
+        # a --n-trials study has no record; the overrides it was created with
+        # still go on it (and on every trial), so the table says its space
+        study.set_user_attr("space_overrides", {
+            f: getattr(args, f) for f in ("range", "choices", "derive")
+            if getattr(args, f)})
     print_banner(study_name, storage_spec, scenario, fixed_train, fixed_eval,
                  args,
                  budget=f"{args.n_trials} trials x {args.total_timesteps} "
@@ -877,11 +1284,19 @@ def run_per_worker(args: argparse.Namespace, scripts: DomainScripts,
                  sampler=f"TPE seed {args.seed}, constant liar "
                          f"{'on' if args.constant_liar else 'off'}")
     show_space(scripts, args.algo, tier=args.knobs,
-               pinned=set(fixed_train), locked=set(args.fix))
-    warm_start(study, scripts, args, fixed_train)
+               pinned=set(fixed_train), locked=set(args.fix), args=args,
+               bounds=bounds, fixed_train=fixed_train)
+    fresh = not study.trials
+    warm_start(study, scripts, args, fixed_train, bounds=bounds)
+    if fresh:
+        enqueue_references(study, refs)
+    elif refs:
+        print(f"reference: NOT enqueued — study {study_name!r} already holds "
+              f"trials, and reference trials go on a study when it is created")
 
     study.optimize(
-        make_objective(scripts, args, scenario, study_dir, fixed_train, fixed_eval),
+        make_objective(scripts, args, scenario, study_dir, fixed_train,
+                       fixed_eval, bounds=bounds),
         n_trials=args.n_trials,
         timeout=args.timeout,
         # a diverging config (e.g. NaN policy at high lr) fails its own trial,
@@ -993,6 +1408,9 @@ def join_study(args: argparse.Namespace, scripts: DomainScripts, scripts_for,
     check_knob_reach(sscripts, sargs)
     fixed_train = parse_overrides(sargs.train_arg, sscripts.train_args, "train")
     fixed_eval = parse_overrides(sargs.eval_arg, sscripts.eval_args, "eval")
+    check_overrides(sscripts, sargs, fixed_train, resolve_bounds(sscripts, sargs))
+    refs = reference_trials(sscripts, sargs, resolve_bounds(sscripts, sargs),
+                            fixed_train) if creating else []
     study_dir = tuning_root / name
     study_dir.mkdir(parents=True, exist_ok=True)
     tpe_seed = pool.sampler_seed(args.seed, name) if pooled else args.seed
@@ -1001,6 +1419,7 @@ def join_study(args: argparse.Namespace, scripts: DomainScripts, scripts_for,
         direction="minimize" if sargs.minimize else "maximize",
         sampler=make_sampler(tpe_seed, sargs.constant_liar),
         load_if_exists=True)
+    bounds = resolve_bounds(sscripts, sargs, study)
     if creating:
         study.set_user_attr(pool.RECORD_ATTR, record)
 
@@ -1020,12 +1439,15 @@ def join_study(args: argparse.Namespace, scripts: DomainScripts, scripts_for,
                            f"{'on' if sargs.constant_liar else 'off'}; trial n "
                            f"trains on seed {base} + n")
     show_space(sscripts, sargs.algo, tier=sargs.knobs,
-               pinned=set(fixed_train), locked=set(sargs.fix))
+               pinned=set(fixed_train), locked=set(sargs.fix), args=sargs,
+               bounds=bounds, fixed_train=fixed_train)
     if creating:
-        warm_start(study, sscripts, sargs, fixed_train)
+        warm_start(study, sscripts, sargs, fixed_train, bounds=bounds)
+        enqueue_references(study, refs)
 
     draw, run = make_trial(sscripts, sargs, scenario, study_dir, fixed_train,
-                           fixed_eval, train_seed=lambda t: base + t.number)
+                           fixed_eval, train_seed=lambda t: base + t.number,
+                           bounds=bounds)
     member = pool.Member(name=name, study=study,
                          max_trials=record["max_trials"],
                          max_fails=record["max_fails"], draw=draw, run=run)

@@ -74,6 +74,10 @@ applies here. An entry's `#E` citations resolve in that example's
   lines (`core` reaches the extractor knobs, `breadth` reaches `norm_obs`),
   so a winner can be `L3(hp+arch)` or `L3(hp+gym)` — `--show-space` says
   which layers a study can reach before it runs, `--fix` closes one.
+  The space's ranges are defaults: a campaign whose findings moved its
+  centre past them widens them for the study (`--range` / `--choices` /
+  `--derive`, recorded on it) and anchors it with `--enqueue` reference
+  trials (spec §8.6).
   (The diagnosis that *licenses* opening a study at all is `mdp-solve`'s
   exit, quoted at the entry gate above.)
   **Selection-bias rule:** the study winner was selected on its tuning

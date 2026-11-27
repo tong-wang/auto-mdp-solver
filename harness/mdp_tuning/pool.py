@@ -67,7 +67,9 @@ from optuna.trial import TrialState
 CATCH = (RuntimeError, FileNotFoundError, ValueError)
 
 RECORD_ATTR = "mdp_tuning_record"
-RECORD_VERSION = 1
+# 2 adds the space overrides (upstream #108); a version-1 record reads as a
+# study created with none, which is what it was
+RECORD_VERSION = 2
 
 # the per-study settings — what the creating launch records and every later
 # worker takes from the study. What stays per worker: --seed (it seeds the
@@ -79,7 +81,18 @@ RECORD_FIELDS = (
     "beta", "episode_len", "min_rollout_episodes", "warm_start",
     "train_arg", "eval_arg", "total_timesteps", "eval_seeds", "metric",
     "minimize", "score_checkpoint", "constant_liar", "max_trials", "max_fails",
+    # the study's space: --range / --choices / --derive, in the canonical
+    # spelling parse_args gives them, so "5e2" cannot contradict "512" — and
+    # the reference trials it was created with (--enqueue)
+    "range", "choices", "derive", "enqueue",
 )
+# what a field reads as on a record written before it existed
+RECORD_DEFAULTS: dict[str, object] = {"range": [], "choices": [], "derive": [],
+                                      "enqueue": []}
+
+
+def _recorded(record: dict, f: str):
+    return record[f] if f in record else RECORD_DEFAULTS[f]
 
 # a lock file older than this while a waiter waits is taken as abandoned by a
 # dead holder; the locked section is a count, an ask and a draw — well under it
@@ -220,9 +233,10 @@ def record_mismatches(args: argparse.Namespace, record: dict) -> list[str]:
     per-study flag at all."""
     diffs = []
     for f in RECORD_FIELDS:
-        if f in args.explicit and _plain(getattr(args, f)) != record.get(f):
+        recorded = record.get(f, RECORD_DEFAULTS.get(f))
+        if f in args.explicit and _plain(getattr(args, f)) != recorded:
             diffs.append(f"{f}: this launch {getattr(args, f)!r}, "
-                         f"recorded {record.get(f)!r}")
+                         f"recorded {recorded!r}")
     return diffs
 
 
@@ -230,7 +244,7 @@ def apply_record(args: argparse.Namespace, record: dict) -> argparse.Namespace:
     """This worker's flags with the study's settings in place of its own."""
     joined = argparse.Namespace(**vars(args))
     for f in RECORD_FIELDS:
-        setattr(joined, f, record[f])
+        setattr(joined, f, _recorded(record, f))
     return joined
 
 
@@ -263,11 +277,19 @@ def pick(members: list[Member]) -> tuple[Member, int] | None:
     budget left. Largest share of its budget left wins, ties by join order.
 
     Recomputed on every pick rather than cached: a RUNNING trial that ends as
-    FAIL hands its study one trial back."""
+    FAIL hands its study one trial back.
+
+    A study whose count is reached still has an ask while it holds WAITING
+    trials: those are already counted, and the ask is what runs them rather
+    than adding one. Refusing it stranded an enqueued trial 0 whenever N was
+    no larger than the enqueued trials (``--max-trials 1``, or N reference
+    trials) — the study read as full and none of them ever trained."""
     best: tuple[Fraction, Member, int] | None = None
     for m in members:
         counted, fails = counts(m.study)
-        if counted >= m.max_trials or fails >= m.max_fails:
+        waiting = any(t.state == TrialState.WAITING
+                      for t in m.study.get_trials(deepcopy=False))
+        if (counted >= m.max_trials and not waiting) or fails >= m.max_fails:
             continue
         share = Fraction(m.max_trials - counted, m.max_trials)
         if best is None or share > best[0]:
