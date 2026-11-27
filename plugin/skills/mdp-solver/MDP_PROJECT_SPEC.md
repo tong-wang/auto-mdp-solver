@@ -1981,7 +1981,11 @@ same either way.
 campaign with no findings of its own derives, and the floor every later
 campaign answers to. Each row is a *forced move* against that state of
 knowledge, not against a better one — a campaign that has measured the knob
-cites its own result and stays at L1:
+cites its own result and stays at L1. A row is a **default with its
+reasoning**, not a constraint: it names the signal it reads, so a campaign that
+moves the knob at L2 argues with that signal rather than with the number, and
+the rows whose knobs interact carry their diagnosis beside them (the brake
+rows, below the table):
 
 | knob | rule |
 |---|---|
@@ -1992,7 +1996,7 @@ cites its own result and stays at L1:
 | LR schedule | exogenous noise dominates reward variance (read the IR's uncertainty block) → 1e-4 → 1e-5; near-deterministic dense-reward → 3e-4 → 3e-5. `lr_final = lr_init/10`. |
 | clip schedule | 0.2 → 0.05 (`clip_final = clip_init/4`). |
 | `ent_coef` | 0.005; 0.01+ where premature determinism is a known hazard (bandit-like exploration, sparse success). |
-| `n_epochs`, `target_kl` | **Set by the displacement per rollout** (below the table). The passes follow the rollout's cost and the policy class: rollouts cheap relative to the update (an in-process simulator — every IR-era domain) and a discrete (softmax) policy → `n_epochs` 2; expensive rollouts (an external simulator, a real system) or a smooth continuous (Gaussian) policy → 10. The 10 is the PPO paper's MuJoCo setting (10 epochs, 2048-step batch, minibatch 64, Adam 3e-4, no KL stop; the same paper used 3 on Atari), chosen where squeezing each rollout paid and a Gaussian policy with a shared log-std saturates the clip gently. `target_kl` 0.02 on both branches, as the brake that ends the passes when the clip fails to hold — at 2 passes it is expected never to trip. **Repeated truncation says the step per rollout is too large, and it has three levers:** lower the LR, cut the passes, or move the stop — read which from the valve statistics below. The 2 is one campaign's measurement (game2048, upstream #107), so it is a prior a study checks: `mdp_tuning` searches `n_epochs` at `core` and `target_kl` at `breadth`. |
+| `n_epochs`, `target_kl` | **Set by the displacement per rollout** (below the table, with the symptoms that move them at L2). Rollouts cheap relative to the update (an in-process simulator — every IR-era domain) and a discrete (softmax) policy → `n_epochs` 2, **KL stop off** (`target_kl=None`, SB3's own default, as both the derived value and the parser default; the flag then takes a number to switch a brake on). Expensive rollouts (an external simulator, a real system) or a smooth continuous (Gaussian) policy → 10 / 0.02. The 10 is SB3's default and the PPO paper's MuJoCo setting (10 epochs, 2048-step batch, minibatch 64, Adam 3e-4; the same paper used 3 on Atari), chosen where squeezing each rollout paid and a Gaussian policy with a shared log-std saturates the clip gently; the 0.02 is this table's brake on those ten passes (SB3 sets none). The 2-pass, no-stop default is one campaign's measured winner (game2048, upstream #107), so `mdp_tuning` checks it: `n_epochs` at `core`, `target_kl` at `breadth`. |
 | `norm_obs` | §8.3 decision per the IR (heterogeneous stationary → on; drifting/accumulator obs → off, prefer sufficient-statistic obs). Both values are reachable from the CLI (`--no_norm_obs`, §8.2 tier 1) — a derivation whose result the script cannot express is not a derivation. **The signal is a prior, not a verdict**: both of its branches are claims about the state distribution a *trained* policy visits, so neither is observable when the row is applied, and two campaigns have falsified it in opposite directions (mab #E8/#E10 → +71.9 for the ON the rule ruled out; adi_flex F36–F38 → a 74.6-point observation-encoding artifact that exists only at the ON the rule prescribed; §8.3). So derive it *and* let `mdp_tuning`'s `breadth` tier check it — a campaign that opens it records the outcome the way γ's bias-variance move is recorded. Where the derived value is computed at runtime, §8.3's `BooleanOptionalAction` rule applies. |
 | `norm_reward` | on, with `gamma=args.gamma` passed (§8.3). Reachable in `mdp_tuning`'s `all` scope and held at this value below it: §8.3's own reasoning — training-only, largely redundant with `normalize_advantage` — is what puts it in the frozen tier rather than at `breadth`, and no campaign has yet moved it. It is there for reachability, since a derivation nothing can contradict is not one. |
 | `normalize_advantage` | on. PPO's per-minibatch rescaling of advantages to zero mean / unit variance, exposed as `--no-normalize-advantage`. It is stated here rather than inherited silently from SB3 because §8.3 *reasons from* it — it is the premise that downgrades reward norm to a critic-scaling detail — and a load-bearing premise no script exposes is one no campaign can check. `mdp_tuning` opens it at `breadth`. Off only as a logged L2 move: the one measurement is decisively for the default (adi_flex A14, +108.05 main effect for ON, ~6× worse seed dispersion for OFF), which is also why searching it is cheap rather than dangerous. |
@@ -2017,28 +2021,42 @@ target), so it is selection-biased — a maximum over noisy minibatch estimates
 — and, because the per-minibatch KL falls with the LR anneal while the trip
 point stays fixed, it brakes early and opens late. A rollout-level test after
 each epoch keeps the epoch that crosses, so it pins the displacement at about
-1.7 × target at every stage and cancels the anneal. Hence the row: where
-rollouts are cheap there is no sample-efficiency motive to re-use one ten
-times, and on a sharp discrete policy one noisy minibatch can move a rare
-action's ratio from 1 to 5, so extra passes fit the rollout's advantage noise
-and drift the policy. The measurement behind the 2 (game2048, maskable PPO on
-4x4, 60M-step legs, 5 seeds, protocol funnel): the 10 / 0.02 recipe 160.4k;
-the test off with a fixed 2 passes 180.8k, above on 5 / 5 seeds; 1 / 3 / 4
-passes 177.8 / 160.5 / 139.6k; every rollout-level stop at a fixed target held
-1.66–1.78 × target and faded. That bracket varied the passes at one LR
-schedule, so it cannot separate "more passes" from "a larger step per
-rollout" — which is why a study searching both records `lr_x_n_epochs` on every
-trial beside the sampled values.
+1.7 × target at every stage and cancels the anneal. Hence the cheap,
+discrete branch: few passes and no stop. Where rollouts are cheap there is no
+sample-efficiency motive to re-use one ten times; on a sharp discrete policy
+one noisy minibatch can move a rare action's ratio from 1 to 5, so extra passes
+fit the rollout's advantage noise and drift the policy; and at two passes the
+LR schedule alone sets the displacement and anneals it, which a fixed-target
+stop could only brake early or pin. The measurement behind it (game2048,
+maskable PPO on 4x4, 60M-step legs, 5 seeds, protocol funnel): the 10 / 0.02
+recipe 160.4k; the stop off with a fixed 2 passes 180.8k, above on 5 / 5 seeds;
+1 / 3 / 4 passes (stop off) 177.8 / 160.5 / 139.6k; a 3-pass cap under the
+minibatch stop +10.1k over the recipe, the minibatch stop at 0.035 +1.3k and at
+0.05 −4.5k (capping the passes bought most of it, loosening the stop little);
+every rollout-level
+stop at a fixed target held 1.66–1.78 × target and faded. That bracket varied
+the passes at one LR schedule, so it cannot separate "more passes" from "a
+larger step per rollout" — which is why a study searching both records
+`lr_x_n_epochs` on every trial beside the sampled values.
 
-**The valve statistics an L1 run reads**, so that "repeated truncation" is a
-number: per iteration, the passes actually run (the change in SB3's
-`train/n_updates`, which counts completed epochs — SB3 keeps that counter out
-of tensorboard, so a script that reads its valve there logs the delta itself),
-`train/approx_kl` (the last pass's minibatch mean), `train/clip_fraction`, the
-count of iterations with `approx_kl` above 0.1, and — where the script computes
-it — the rollout-level KL after the passes. Passes below `n_epochs` mean the
-stop tripped; which lever to move follows from whether it trips early (the
-step) or throughout (the passes).
+**Reading the brakes, and moving them at L2.** What an L1 run logs and reads,
+so that each symptom below is a number: per iteration, `train/approx_kl` (the
+last pass's minibatch mean), `train/clip_fraction`, the count of iterations
+with `approx_kl` above 0.1, and — where a stop is on — the passes actually run
+(the change in SB3's `train/n_updates`, which counts completed epochs; SB3
+keeps that counter out of tensorboard, so a script that reads it there logs the
+delta itself) and, where the script computes it, the rollout-level KL after
+the passes. Read the symptom, then move the lever it names — one at a time, and
+logged as the L2(hp) move it is:
+
+| what the run shows | what it says | lever |
+|---|---|---|
+| `approx_kl` and clip fraction high at the full step, many iterations above 0.1 (game2048's 4-pass arm at the full step: 0.048 / 0.16, 55 iterations above 0.1 in 10M steps — −27.2k against the 2-pass arm over 0–20M) | each rollout moves the policy too far | cut the passes (2 → 1) or lower the LR — not a stop, which can only brake early or pin the displacement |
+| isolated iterations above 0.1, each followed by a drop in the score | the clip failed to hold on a few rollouts | switch a brake on: `target_kl` 0.02–0.05, per minibatch, as a backstop that should trip rarely |
+| a stop on, and the passes run fall below `n_epochs` on most iterations | the stop is steering, not braking | lower the LR or cut the passes until it trips rarely; repeated truncation is never fixed by raising the target |
+| rollouts expensive (an env step comparable to the update's per-sample cost) | re-using a rollout pays | more passes, toward the 10 / 0.02 branch; at an unchanged LR the displacement grows with them, so watch for the first row's symptoms and lower the LR if they appear |
+| a study or bracket that moves the passes | the passes and the step confound | hold LR × `n_epochs` fixed to separate them (4 passes at LR/4 against 1 pass at LR); `mdp_tuning` records `lr_x_n_epochs` on every trial |
+| a stop at the other granularity (`kl_stop`) | neither granularity of a fixed-target stop steers | open it only to test that, at `--knobs all` |
 
 **Which knobs a tuning study opens follows this table.** `mdp_tuning`'s
 tiers are budget scopes ordered by how much the derivation above already knows:
@@ -2050,8 +2068,8 @@ measured spread — and `n_epochs`, whose row is a one-campaign prior),
 rather than free — `gamma`, since γ > β is never sampled; `norm_obs`, whose row
 states a prior neither branch of which is observable when it is made; and
 `target_kl`, the brake on the passes, which interacts with the learning rate
-`core` is already searching and whose "off with a fixed small `n_epochs`" is
-otherwise unreachable — and `all` adds what stays at its derived value unless
+`core` is already searching, and whose two branches (off at 2 passes, 0.02 at
+10) a study has to be able to cross in either direction — and `all` adds what stays at its derived value unless
 asked for (`clip_init`, `max_grad_norm`, `norm_reward`, and the stop's
 granularity `kl_stop` ∈ {minibatch, epoch} where a script implements both).
 "Off" is sent as a target the stop cannot reach (1000), the one spelling every

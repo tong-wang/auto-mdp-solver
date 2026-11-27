@@ -568,8 +568,9 @@ PPO_TIER_BREADTH: tuple[str, ...] = PPO_TIER_CORE + (
     # + net_arch's DEPTH axis, which core holds at the script's own value
     "batch_size", "vf_coef",
     # target_kl is the brake on the passes, and it interacts with the learning
-    # rate core is already searching — frozen, it held "off with a fixed small
-    # n_epochs" (the configuration that won, upstream #107) outside every study
+    # rate core is already searching. §8.6 derives it off at 2 passes and 0.02
+    # at 10 (upstream #107); frozen, a study could cross neither way — the
+    # configuration that won was unreachable from every 0.02-deriving domain
     "target_kl",
     # gamma is bounded by the problem: the sampler draws in (β-0.05, β] and can
     # never exceed β, so opening it buys a logged bias-variance move (§8.6),
@@ -842,6 +843,12 @@ class Space:
     # overrides=...) -> Bounds, and the parser for the three override flags
     bounds: Callable[..., Bounds] | None = None
     parse_overrides: Callable[[list[str], list[str], list[str]], dict] | None = None
+    # dests where a None derivation is a VALUE rather than "computed at
+    # runtime", with the CLI spelling every script receives for it. §8.6
+    # derives the KL stop off as target_kl=None; a script that keeps a numeric
+    # parser default would otherwise run every trial with its stop on, since a
+    # None is left off the command line.
+    none_spelling: dict[str, object] = field(default_factory=dict)
 
 
 SPACES: dict[str, Space] = {
@@ -855,5 +862,6 @@ SPACES: dict[str, Space] = {
         encode=encode_ppo,
         bounds=ppo_bounds,
         parse_overrides=parse_ppo_overrides,
+        none_spelling={"target_kl": TARGET_KL_OFF},
     ),
 }

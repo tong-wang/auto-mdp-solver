@@ -294,9 +294,23 @@ def derived_assignment(scripts: DomainScripts) -> dict[str, object]:
     ``None`` derived value is skipped because there is nothing to put on a
     command line: it means the script computes that knob at runtime (§8.4's
     mab carve-out), so leaving the flag off *is* how the derivation is applied.
+
+    One ``None`` is a value instead: §8.6 derives the KL stop off as
+    ``target_kl=None``. Where the parser default is ``None`` too, leaving the
+    flag off applies it; where the script keeps a numeric default, the trial
+    carries the space's spelling of "off" (a target that never trips), or
+    every trial would run with the stop on.
     """
-    return {k: v for k, v in scripts.l1_derived.items()
-            if k in scripts.train_args and v is not None}
+    spelled = SPACES[scripts.algo].none_spelling if scripts.algo in SPACES else {}
+    out: dict[str, object] = {}
+    for k, v in scripts.l1_derived.items():
+        if k not in scripts.train_args:
+            continue
+        if v is not None:
+            out[k] = v
+        elif k in spelled and scripts.train_args[k].default is not None:
+            out[k] = spelled[k]
+    return out
 
 
 def promoted_knobs(scripts: DomainScripts) -> dict[str, tuple]:

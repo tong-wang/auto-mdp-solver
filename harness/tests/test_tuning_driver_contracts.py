@@ -386,6 +386,28 @@ def test_a_runtime_derived_knob_is_left_off_the_command_line(tmp_path):
     assert "--norm-obs" not in cmd and "--no-norm-obs" not in cmd
 
 
+def test_a_derived_kl_stop_off_reaches_every_trial(tmp_path):
+    """§8.6 derives the KL stop off for a cheap simulator with a discrete
+    policy, as target_kl=None. That None is a value, not "computed at runtime":
+    with a None parser default, omitting the flag applies it; a script that
+    keeps a numeric default gets the space's "off" (a target that never
+    trips), or every trial would run with the stop on."""
+    from mdp_tuning.driver import ArgSpec
+    from mdp_tuning.spaces import TARGET_KL_OFF
+
+    numeric = _train_scripts(
+        tmp_path, {"target_kl": ArgSpec(flag="--target_kl", multi=False,
+                                        default=0.02)},
+        {"target_kl": None})
+    cmd = _cmd(numeric, {}, tmp_path)
+    assert cmd[cmd.index("--target_kl") + 1] == str(TARGET_KL_OFF)
+    null = _train_scripts(
+        tmp_path, {"target_kl": ArgSpec(flag="--target_kl", multi=False,
+                                        default=None)},
+        {"target_kl": None})
+    assert "--target_kl" not in _cmd(null, {}, tmp_path)
+
+
 def test_fix_holds_a_knob_at_its_derived_value_not_its_default(tmp_path):
     """Spec §8.6 says --fix "holds a knob at its derived value"; the flag's own
     help said "at the train script's default" and the code matched the help, so

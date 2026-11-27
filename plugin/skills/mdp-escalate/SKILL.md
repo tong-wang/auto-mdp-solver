@@ -77,7 +77,10 @@ applies here. An entry's `#E` citations resolve in that example's
   The space's ranges are defaults: a campaign whose findings moved its
   centre past them widens them for the study (`--range` / `--choices` /
   `--derive`, recorded on it) and anchors it with `--enqueue` reference
-  trials (spec §8.6).
+  trials (spec §8.6). The L1 rows are defaults too, each with the signal it
+  reads; before moving the brake knobs (`n_epochs`, `target_kl`, the LR
+  step they share) by hand, read §8.6's symptom → lever table under "Reading
+  the brakes".
   (The diagnosis that *licenses* opening a study at all is `mdp-solve`'s
   exit, quoted at the entry gate above.)
   **Selection-bias rule:** the study winner was selected on its tuning
