@@ -51,6 +51,10 @@ class ArgSpec:
     takes_value: bool = True     # False for store_true/store_false/BooleanOptionalAction
     flag_const: object = None    # what a bare `flag` stores when takes_value is False
     negative_flag: str | None = None  # BooleanOptionalAction's --no-* form
+    # the parser's own `type` callable and `choices`, which a study-declared
+    # axis (--search-arg, upstream #109) checks its values against at launch
+    type: object = None
+    choices: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -96,7 +100,8 @@ def _parser_args(parser) -> dict[str, ArgSpec]:
         out[action.dest] = ArgSpec(
             flag=flag, multi=multi, default=action.default,
             takes_value=takes_value, flag_const=flag_const,
-            negative_flag=negative)
+            negative_flag=negative, type=action.type,
+            choices=tuple(action.choices) if action.choices is not None else None)
     return out
 
 

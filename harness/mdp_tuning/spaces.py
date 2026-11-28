@@ -32,6 +32,12 @@ move with a measured result, and once it leaves a fixed radius the containment
 this module promises is gone. What stays a refusal does not become an
 override: γ > β, an ``n_steps`` under the rollout floor, a ``batch_size``
 above the rollout, a schedule whose final exceeds its init.
+
+A study may also search an argument the space has no knob for: a tier-3
+train-script dest it declares as an axis of its own (``--search-arg``, upstream
+#109). The axis rides on :class:`Bounds` (``declared``) so that every report
+reads one resolved space, but it belongs to the script and not to the
+algorithm, so it is typed, checked and drawn in :mod:`mdp_tuning.axes`.
 """
 
 from __future__ import annotations
@@ -147,6 +153,12 @@ class Bounds:
     default to ``(default, kept)``: optuna fixes a categorical's choices the
     first time a study draws it, so a study resumed after the default list
     changed must keep drawing from the list it started with.
+
+    ``declared`` maps each study-declared axis (``--search-arg``, upstream
+    #109) to its values, typed by the train script's parser: a tier-3 argument
+    this study searches that is no knob of the family space. The family's
+    sampler never sees it; the driver draws it after the family's own knobs,
+    so a study that declares none draws exactly what it drew before.
     """
 
     ranges: dict[str, tuple[float, float]]
@@ -154,6 +166,7 @@ class Bounds:
     derived: dict[str, tuple[str, float]]
     overridden: dict[str, tuple] = field(default_factory=dict)
     kept: dict[str, tuple] = field(default_factory=dict)
+    declared: dict[str, tuple] = field(default_factory=dict)
 
     def log2_range(self, knob: str) -> tuple[int, int]:
         lo, hi = self.ranges[knob]
@@ -177,11 +190,19 @@ class Bounds:
         return replace(self, choices=choices, kept=kept)
 
     def stored_conflicts(self, stored: dict[str, tuple]) -> dict[str, tuple]:
-        """Overridden categoricals whose list differs from the study's own."""
-        return {k: (tuple(held), tuple(self.choices[k]))
-                for k, held in stored.items()
-                if k in self.overridden and k in self.choices
-                and tuple(held) != tuple(self.choices[k])}
+        """Overridden categoricals and declared axes whose list differs from
+        the study's own."""
+        out = {}
+        for k, held in stored.items():
+            if k in self.declared:
+                asked = self.declared[k]
+            elif k in self.overridden and k in self.choices:
+                asked = self.choices[k]
+            else:
+                continue
+            if tuple(held) != tuple(asked):
+                out[k] = (tuple(held), tuple(asked))
+        return out
 
 
 def ppo_bounds(*, n_envs: int = 1, n_steps_fixed: int | None = None,
@@ -635,6 +656,20 @@ PPO_DERIVED: dict[str, tuple[str, float]] = {
     "clip_final": ("clip_init", 0.25),
 }
 
+# Every optuna parameter name sample_ppo can draw. Most are knob dests; the
+# rest are the sampler's own coordinates (log2 axes, gamma's offset from beta,
+# lambda's distance from 1). A study-declared axis is drawn under its dest's
+# name, and one study holds one parameter per name, so a tier-3 dest spelled
+# like one of these is refused (upstream #109). A test samples every knob at
+# every tier and holds this set to exactly what it draws.
+PPO_PARAM_NAMES: frozenset[str] = frozenset({
+    "learning_rate", "ent_coef", "gamma_at_beta", "beta_minus_gamma",
+    "one_minus_gae_lambda", "clip_init", "log2_n_steps", "n_epochs",
+    "target_kl", "kl_stop", "vf_coef", "max_grad_norm", "log2_net_width",
+    "net_depth", "embed_dim", "features_dim", "channels", "log2_batch_size",
+    *BOOL_KNOBS,
+})
+
 
 # --- per-study overrides (upstream #108) ------------------------------------
 
@@ -797,6 +832,8 @@ def _show(knob: str, value) -> str:
     """A space value for a human: ``off`` for the never-tripping KL target,
     ``x0.1`` for a schedule factor, ``lo..hi`` for a range, ``{…}`` for a list."""
     def num(v) -> str:
+        if isinstance(v, bool):
+            return "true" if v else "false"   # the CLI's words (a declared flag)
         if knob == "target_kl" and v == TARGET_KL_OFF:
             return "off"
         return f"{v:g}" if isinstance(v, float) else str(v)
@@ -810,6 +847,8 @@ def _show(knob: str, value) -> str:
 
 def describe_axis(b: Bounds, knob: str) -> str:
     """One knob's resolved axis, the way --show-space prints it."""
+    if knob in b.declared:
+        return _show(knob, b.declared[knob])
     if knob in b.ranges:
         scale = {"log": "log", "linear": "uniform", "lambda": "log(1-lambda)",
                  "pow2": "2^k"}[RANGE_SCALE[knob]]
@@ -849,6 +888,8 @@ class Space:
     # parser default would otherwise run every trial with its stop on, since a
     # None is left off the command line.
     none_spelling: dict[str, object] = field(default_factory=dict)
+    # every optuna parameter name ``sample`` can draw (see PPO_PARAM_NAMES)
+    params: frozenset[str] = frozenset()
 
 
 SPACES: dict[str, Space] = {
@@ -863,5 +904,6 @@ SPACES: dict[str, Space] = {
         bounds=ppo_bounds,
         parse_overrides=parse_ppo_overrides,
         none_spelling={"target_kl": TARGET_KL_OFF},
+        params=PPO_PARAM_NAMES,
     ),
 }

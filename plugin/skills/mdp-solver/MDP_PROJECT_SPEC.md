@@ -1592,7 +1592,9 @@ nothing downstream of that log able to tell.
 
 **Tier 3 — domain-specific.** `frame_stack`, `cnn_arch`, `mask`, `edge_dim`,
 `anchor_coef`, and anything else one problem needs. Named locally, checked by
-nothing, and that is correct.
+nothing, and that is correct. Whether a study may *search* one is the separate
+question the tier does not decide: it may, by declaring it as an axis of that
+study alone (`--search-arg`, §8.6), which adds nothing to the family's space.
 
 - Always `_build_arg_parser()` (private) + `parse_args()` (public) + `main()` + `if __name__ == "__main__": main()`.
 - `_build_arg_parser()` returns the parser; `parse_args()` calls `.parse_args()` on it and returns the namespace. This split lets other scripts reuse the parser (e.g. to add extra arguments) without re-implementing it.
@@ -2144,8 +2146,8 @@ open L2. Tuning (`mdp_tuning`) is the escalation the hp layer is searched from:
 it warm-starts from the script's `_L1_DERIVED` (§8.4) — the parser defaults
 where a script declares none — searches the
 `core` knob tier by default, and derives schedule finals — see its `--knobs`,
-`--fix`, `--beta`, `--episode-len` flags, and the per-study space overrides
-and reference trials at the end of this section. A script that does not expose an
+`--fix`, `--beta`, `--episode-len` flags, and the per-study space overrides,
+reference trials and declared axes at the end of this section. A script that does not expose an
 in-tier knob makes the study search a smaller space than it reports, so naming
 a tier explicitly turns that into a launch failure rather than a warning (§8.2
 tier 2).
@@ -2236,6 +2238,36 @@ rule than the warm start: it names every knob the study searches, only those,
 and sits **exactly** on the space. Rounding suits the L1 centre, which is a
 prior; a reference is a measured recipe, and a rounded one is a different
 recipe.
+
+**A study can declare an axis of its own** (upstream #109). The overrides above
+move the radius on axes the space already has; a campaign's findings can also
+add one. That happens when it has measured a lever that is no family knob and
+should not become one: a tier-3 argument of its own train script (§8.2), whose
+effect depends on a knob the study is searching. Splitting it into one study
+per value (`--train-arg`) fixes the split of trials between the values in
+advance and blinds each sampler to the other's trials. `--search-arg
+DEST=A,B,…` instead declares a categorical axis over that dest, for that study
+alone. It is drawn like a family categorical, after the family's knobs, so a
+study that declares none draws what it drew before. The drawn value goes on
+the trial's command line as a `--train-arg` value would, and to the eval script
+when it takes the same dest. The axis is checked at launch against the
+script's own parser: the dest exists, every value passes its `type` and
+`choices`, and a boolean flag can receive both values. The derivation's value
+for the dest (its `_L1_DERIVED` entry, else the parser default) must be on the
+list, because trial 0 is the derivation and a one-token value has nothing to
+round to; under `--no-warm-start` trial 0 is not the derivation, and that check
+lapses. Refused: a knob of the family space or a derived final (re-range those
+with `--choices` / `--range` / `--derive`); a dest `--train-arg` or `--fix`
+also names; the dests a study sets or that name a run (`scenario_name`,
+`total_timesteps`, `outdir`, `seed`, `tag`), the structural `n_envs` and the
+diagnostic outputs; a list-valued dest; and a list of one value, which is a
+pin. Like the overrides, the axis is recorded on the study, named in
+`--show-space` and the launch banner, carried on every trial and fixed once
+the study first draws it, and a reference trial names it. What the harness
+cannot know is which layer the argument moves, so every report names it
+*study-declared (tier 3: the escalation entry tags its layer)*. Reading the
+layer tags off the knobs that moved, above, is then the escalation entry's
+duty for this axis, as it is for a `--train-arg` lever.
 
 ---
 

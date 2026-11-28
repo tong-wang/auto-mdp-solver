@@ -77,7 +77,10 @@ applies here. An entry's `#E` citations resolve in that example's
   The space's ranges are defaults: a campaign whose findings moved its
   centre past them widens them for the study (`--range` / `--choices` /
   `--derive`, recorded on it) and anchors it with `--enqueue` reference
-  trials (spec §8.6). The L1 rows are defaults too, each with the signal it
+  trials (spec §8.6). A measured lever that is no family knob, a tier-3
+  argument of the train script, joins the search as a study-declared axis
+  (`--search-arg DEST=A,B,…`) instead of one study per value; the harness
+  cannot tell its layer, so the round's tag names it. The L1 rows are defaults too, each with the signal it
   reads; before moving the brake knobs (`n_epochs`, `target_kl`, the LR
   step they share) by hand, read §8.6's symptom → lever table under "Reading
   the brakes".

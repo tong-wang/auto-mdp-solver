@@ -68,8 +68,14 @@ CATCH = (RuntimeError, FileNotFoundError, ValueError)
 
 RECORD_ATTR = "mdp_tuning_record"
 # 2 adds the space overrides (upstream #108); a version-1 record reads as a
-# study created with none, which is what it was
-RECORD_VERSION = 2
+# study created with none, which is what it was. 3 adds the study-declared
+# axes (upstream #109). The newest version this release reads: a record newer
+# than it holds a setting this worker would silently drop, so it is refused.
+RECORD_VERSION = 3
+# A record is written at the oldest version that expresses it, so a worker
+# that predates a field can still serve a study that does not use it. The
+# version each field first needed, for the fields after 2:
+_FIELD_SINCE: dict[str, int] = {"search_arg": 3}
 
 # the per-study settings — what the creating launch records and every later
 # worker takes from the study. What stays per worker: --seed (it seeds the
@@ -85,10 +91,13 @@ RECORD_FIELDS = (
     # spelling parse_args gives them, so "5e2" cannot contradict "512" — and
     # the reference trials it was created with (--enqueue)
     "range", "choices", "derive", "enqueue",
+    # its declared axes (--search-arg), spelled as the train script's parser
+    # reads them (axes.canonical_search_args)
+    "search_arg",
 )
 # what a field reads as on a record written before it existed
 RECORD_DEFAULTS: dict[str, object] = {"range": [], "choices": [], "derive": [],
-                                      "enqueue": []}
+                                      "enqueue": [], "search_arg": []}
 
 
 def _recorded(record: dict, f: str):
@@ -210,8 +219,36 @@ def make_record(args: argparse.Namespace, domain: str, scenario: str) -> dict:
     """The study's settings, as its creating launch gives them."""
     record = {f: _plain(getattr(args, f)) for f in RECORD_FIELDS}
     record["scenario_name"] = scenario
-    record.update(version=RECORD_VERSION, domain=domain, seed_base=args.seed)
+    record.update(version=record_version(record), domain=domain,
+                  seed_base=args.seed)
     return record
+
+
+def record_version(record: dict) -> int:
+    """The oldest record version that expresses these settings: 2, unless a
+    field added since is set. A study that declares no axis is then still
+    one that a worker from the release before can serve as it was created."""
+    return max([2] + [v for f, v in _FIELD_SINCE.items()
+                      if record.get(f, RECORD_DEFAULTS.get(f))
+                      != RECORD_DEFAULTS.get(f)])
+
+
+def unreadable(record: dict) -> str | None:
+    """Why this worker cannot serve a study from its record, or ``None``.
+
+    A record newer than this release holds a setting this worker does not
+    know, and a worker does not refuse a field it does not know. It would
+    draw without it, and the study's trials would run two configurations
+    under one record. This check is what makes the next field safe; a
+    worker from before it (v0.12.1 and earlier) does not run it, which the
+    release notes say."""
+    version = record.get("version", 1)
+    if isinstance(version, int) and version > RECORD_VERSION:
+        return (f"its record is version {version}, and this mdp_tuning reads "
+                f"up to version {RECORD_VERSION}, so it would drop a setting "
+                f"the study was created with. Upgrade this worker's "
+                f"auto-mdp-solver to the release that created the study")
+    return None
 
 
 def read_record(storage, name: str) -> tuple[dict | None, int | None]:

@@ -142,6 +142,40 @@ different one. List values keep their commas (`net_arch=256,256,n_epochs=2`).
 Each trial also records `lr_x_n_epochs`, the share of the displacement per
 rollout (§8.6) that the two knobs confound when a study searches both.
 
+**Study-declared axes** (upstream #109). `--search-arg DEST=A,B,…`
+(repeatable) is the searching twin of `--train-arg`: it searches a train-script
+argument that is no knob of the space, such as a tier-3 lever the campaign has
+measured, as a categorical axis of this study alone. The family space does not
+grow.
+
+```bash
+python -m mdp_tuning <domain> --knobs core \
+    --search-arg adv_norm=minibatch,rollout \
+    --enqueue learning_rate=3.5e-5,n_epochs=2,adv_norm=rollout --show-space
+#   tunable  (N+1): learning_rate, ..., adv_norm [study-declared]
+#   DECLARED   adv_norm {minibatch, rollout} — study-declared (tier 3: the
+#              escalation entry tags its layer) ...
+```
+
+The axis is checked at launch against the script's own parser: the dest
+exists, each value passes its `type` and `choices`, and a boolean flag
+(`true,false`) can receive both values. The derivation's value for the dest
+(`_L1_DERIVED`, else the parser default) must be listed, since trial 0 is the
+derivation; that check lapses under `--no-warm-start`. It is refused for a
+knob of the space or a derived final (use `--choices` / `--range` /
+`--derive`), for a dest `--train-arg` or `--fix` also names, for the
+study-level and identity dests (`scenario_name`, `total_timesteps`, `outdir`,
+`seed`, `tag`), `n_envs` and the diagnostic outputs, for a list-valued dest,
+and for a list of one value. It is drawn after the family's knobs, so a study
+without one draws what it drew before. The drawn value goes on the trial's
+command line, and to the eval script when it takes the same dest. The axis is
+recorded on the study in the parser's own reading (`1e-3` and `0.001` are one
+spelling), on every trial (`space_overrides`), and in `--show-space` and the
+banner; a reference trial names it. A `--n-trials` study, which has no record,
+is refused if it is resumed with other axes than it was created with. The
+harness cannot tell which layer the argument moves, so the escalation entry
+tags it.
+
 **Parallel workers.** Several workers on one study (same `--study-name` and
 `--storage`, different `--seed`) share the table, and TPE models its COMPLETE
 rows only: every worker that draws against the same completed rows fits the
@@ -183,7 +217,7 @@ done
 
 The launch that creates the study **records its settings on the study** —
 scenario, knob tier, `--fix`, `--train-arg` / `--eval-arg`, the space
-overrides and reference trials, `--total-timesteps`, `--eval-seeds`, metric,
+overrides, declared axes and reference trials, `--total-timesteps`, `--eval-seeds`, metric,
 `--constant-liar`, N, the FAIL cap — and its `--seed` as the study's **seed
 base: trial n trains on
 `base + n`**, whichever worker runs it. A later worker takes the record's

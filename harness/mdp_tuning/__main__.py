@@ -25,11 +25,12 @@ from __future__ import annotations
 import argparse
 import contextlib
 import warnings
+from dataclasses import replace
 from pathlib import Path
 
 import optuna
 
-from mdp_tuning import pool
+from mdp_tuning import axes, pool
 from mdp_tuning.driver import (
     DomainScripts, EVAL_SEEDS_DESTS, build_cmd, load_domain, parse_overrides,
     resolve_metric, resolve_model, run_logged, tsv_column_means,
@@ -91,6 +92,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                         "lr_final, clip_final = the tuned init x FACTOR, "
                         "0 < FACTOR <= 1; 1 holds the schedule flat, and a "
                         "factor above 1 is refused since it inverts it")
+    p.add_argument("--search-arg", action="append", default=[],
+                   metavar="DEST=A,B,...",
+                   help="search a train-script argument that is no knob of "
+                        "the space (repeatable; upstream #109): a categorical "
+                        "axis over DEST, for this study only, the searching "
+                        "twin of --train-arg. Checked against the script's "
+                        "parser at launch (the dest, its type and choices; "
+                        "trial 0's value must be listed unless "
+                        "--no-warm-start), recorded on the study, and drawn "
+                        "onto every trial's command line. A boolean flag "
+                        "takes true,false. The harness cannot tell which "
+                        "layer the argument moves, so the escalation entry "
+                        "tags it")
     p.add_argument("--enqueue", action="append", default=[],
                    metavar="KNOB=V,KNOB=V,...",
                    help="a reference trial enqueued when the study is created "
@@ -220,6 +234,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         canon = canonical_overrides(parsed)
         args.range, args.choices, args.derive = (
             canon["range"], canon["choices"], canon["derive"])
+    # a declared axis, as far as the command line can check it: the parser
+    # it is typed by is the domain's, and main() reads it once it is loaded
+    if args.search_arg:
+        if space.bounds is None:
+            parser.error(f"the {args.algo} space takes no --search-arg")
+        try:
+            args.search_arg = axes.parse_search_args(
+                args.search_arg, space, args.algo, args.train_arg, args.fix)
+        except ValueError as err:
+            parser.error(str(err))
     # "core" is the default tier, but a *request* for a tier is a different
     # thing from falling into one, and only the request can be betrayed by a
     # missing dest — so the sentinel is resolved here rather than by argparse.
@@ -376,7 +400,9 @@ def show_space(scripts: DomainScripts, algo: str, tier: str = "all",
     print(f"eval     : {scripts.eval_script.name}")
     seeds_dest = next((d for d in EVAL_SEEDS_DESTS if d in scripts.eval_args), None)
     print(f"eval episodes flag : {scripts.eval_args[seeds_dest].flag if seeds_dest else 'NOT FOUND'}")
-    print(f"tunable  ({len(tunable)}): {', '.join(tunable)}")
+    declared = sorted(bounds.declared) if bounds is not None else []
+    searched = tunable + [f"{k} [study-declared]" for k in declared]
+    print(f"tunable  ({len(searched)}): {', '.join(searched)}")
     if pinned_shown:
         print(f"pinned   ({len(pinned_shown)}): {', '.join(pinned_shown)} "
               "(fixed via --train-arg)")
@@ -420,11 +446,12 @@ def report_readiness(scripts: DomainScripts, args: argparse.Namespace) -> None:
     tunable = resolve_tunable(scripts, args, fixed_train)
     bounds = resolve_bounds(scripts, args)
     promoted = promoted_knobs(scripts)
+    searched = tunable | set(bounds.declared if bounds is not None else ())
     if promoted:
         detail = "; ".join(
             f"{k}: derived {d!r}, default {f!r}"
-            + ("" if k in tunable else " (outside this tier — held at the "
-                                       "derivation in every trial)")
+            + ("" if k in searched else " (outside this tier — held at the "
+                                        "derivation in every trial)")
             for k, (d, f) in promoted.items())
         print(f"promoted   : {len(promoted)} knob(s) whose default has moved "
               f"off the derivation — {detail}")
@@ -434,6 +461,7 @@ def report_readiness(scripts: DomainScripts, args: argparse.Namespace) -> None:
     enq, skipped, snapped = space.encode(l1_defaults(scripts, tunable),
                                          **sample_kwargs_for(scripts, args),
                                          bounds=bounds)
+    enq.update(axes.centre_point(scripts, bounds))
     trial0 = trial0_config(scripts, args, bounds, enq, tunable, skipped,
                            fixed_train)
     if trial0:
@@ -577,6 +605,11 @@ def _fixed_n_steps(scripts: DomainScripts, args: argparse.Namespace) -> int | No
         return None
 
 
+# the flags that set a study's space, as recorded on it and on every trial
+# (``space_overrides``): the #108 overrides and the #109 declared axes
+SPACE_FLAGS = ("range", "choices", "derive", "search_arg")
+
+
 def overrides_of(args: argparse.Namespace) -> dict:
     """The study's space overrides, parsed from their recorded spelling."""
     space = SPACES[args.algo]
@@ -618,15 +651,20 @@ def resolve_bounds(scripts: DomainScripts, args: argparse.Namespace,
         return None
     bounds = space.bounds(**sample_kwargs_for(scripts, args),
                           overrides=overrides_of(args))
+    declared = getattr(args, "search_arg", None) or []
+    if declared:
+        bounds = replace(bounds,
+                         declared=axes.declared_axes(scripts, declared))
     stored = stored_choices(study)
     conflicts = bounds.stored_conflicts(stored)
     if conflicts:
         detail = "; ".join(describe_change(k, c) for k, c in sorted(conflicts.items()))
         raise SystemExit(
-            f"FATAL: --choices asks for a list this study cannot draw from — "
-            f"{detail} (the study's own list first). optuna fixes a "
-            f"categorical's choices the first time a study draws it: drop the "
-            f"--choices to resume on the study's list, or start a new study")
+            f"FATAL: --choices / --search-arg asks for a list this study "
+            f"cannot draw from — {detail} (the study's own list first). "
+            f"optuna fixes a categorical's choices the first time a study "
+            f"draws it: give the study's own list to resume it, or start a "
+            f"new study")
     return bounds.with_stored(stored)
 
 
@@ -664,6 +702,11 @@ def check_overrides(scripts: DomainScripts, args: argparse.Namespace,
             f"{'; '.join(inert)}. Open the knob's tier (--knobs), drop its "
             f"--fix / --train-arg pin, or drop the override. (--show-space "
             f"lists the resolved space without launching.)")
+    # a declared axis without the derivation on it: trial 0 could not be the
+    # L1 centre, and a one-token value has no neighbour to round to
+    off = axes.centre_problems(scripts, args, bounds)
+    if off:
+        raise SystemExit(f"FATAL: {'; '.join(off)}")
 
 
 def derive_finals(cfg: dict, bounds: Bounds | None, scripts: DomainScripts,
@@ -692,10 +735,12 @@ def print_space(scripts: DomainScripts, args: argparse.Namespace,
     rows = [k for k in space.knobs if k in tunable and describe_axis(bounds, k)]
     rows += [d for d, (src, _) in bounds.derived.items()
              if src in tunable and d in scripts.train_args and d not in fixed_train]
+    rows += sorted(bounds.declared)
     for i, k in enumerate(rows):
         lead = "space    :" if i == 0 else "          "
         mark = "  OVERRIDDEN" if k in bounds.overridden else (
-            "  KEPT" if k in bounds.kept else "")
+            "  KEPT" if k in bounds.kept else (
+                "  STUDY-DECLARED" if k in bounds.declared else ""))
         print(f"{lead} {k} {describe_axis(bounds, k)}{mark}")
     for k, change in sorted(bounds.overridden.items()):
         print(f"OVERRIDDEN {describe_change(k, change)}")
@@ -703,8 +748,14 @@ def print_space(scripts: DomainScripts, args: argparse.Namespace,
         print(f"KEPT       {describe_change(k, change)} — the study was drawn on "
               f"this list, and optuna fixes a categorical's choices within a "
               f"study")
+    for k in sorted(bounds.declared):
+        print(f"DECLARED   {k} {describe_axis(bounds, k)} — study-declared "
+              f"(tier 3: the escalation entry tags its layer). No knob of the "
+              f"{args.algo} space; this study searches it (--search-arg)")
     for line in inert_overrides(scripts, args, fixed_train, bounds):
         print(f"WARNING: override not applied: {line}")
+    for line in axes.centre_problems(scripts, args, bounds):
+        print(f"WARNING: the launch refuses this — {line}")
 
 
 def trial0_config(scripts: DomainScripts, args: argparse.Namespace,
@@ -715,8 +766,9 @@ def trial0_config(scripts: DomainScripts, args: argparse.Namespace,
     space = SPACES[args.algo]
     kw = sample_kwargs_for(scripts, args)
     try:
-        cfg = space.sample(optuna.trial.FixedTrial(enq),
-                           tunable - set(skipped), **kw, bounds=bounds)
+        fixed = optuna.trial.FixedTrial(enq)
+        cfg = space.sample(fixed, tunable - set(skipped), **kw, bounds=bounds)
+        cfg.update(axes.draw(fixed, bounds))
     except (TypeError, ValueError):
         return {}
     return derive_finals(cfg, bounds, scripts, fixed_train, space)
@@ -746,24 +798,29 @@ def _point_value(knob: str, text: str):
         raise ValueError(f"{knob}={text!r} is not a number") from None
 
 
-def parse_point(spec: str, knobs: tuple[str, ...]) -> dict:
+def parse_point(spec: str, knobs: tuple[str, ...],
+                typers: dict | None = None) -> dict:
     """``learning_rate=3e-5,batch_size=2048,net_arch=256,256`` → a config.
 
     Pairs split at a comma that starts a new ``KNOB=``, so a list value keeps
-    its own commas."""
+    its own commas. ``typers`` reads the value on each study-declared axis,
+    through the train script's own parser."""
     import re
+    typers = typers or {}
     out: dict[str, object] = {}
     for pair in re.split(r",(?=\s*[A-Za-z_][A-Za-z0-9_]*\s*=)", spec):
         key, sep, value = pair.partition("=")
         key = key.strip()
         if not sep or not value.strip():
             raise ValueError(f"--enqueue expects KNOB=VALUE pairs, got {pair!r}")
-        if key not in knobs:
-            raise ValueError(f"--enqueue {key}: not a knob of this space; "
-                             f"known: {sorted(knobs)}")
+        if key not in knobs and key not in typers:
+            raise ValueError(f"--enqueue {key}: not a knob of this space or an "
+                             f"axis the study declares; known: "
+                             f"{sorted(set(knobs) | set(typers))}")
         if key in out:
             raise ValueError(f"--enqueue {key} given twice")
-        out[key] = _point_value(key, value)
+        out[key] = (typers[key](value) if key in typers
+                    else _point_value(key, value))
     return out
 
 
@@ -790,15 +847,17 @@ def reference_trials(scripts: DomainScripts, args: argparse.Namespace,
                          f"reference trial (--enqueue)")
     tunable = resolve_tunable(scripts, args, fixed_train)
     kw = sample_kwargs_for(scripts, args)
+    declared = bounds.declared if bounds is not None else {}
+    searched = tunable | set(declared)
     out = []
     for i, spec in enumerate(specs, 1):
         where = f"--enqueue #{i} ({spec})"
         try:
-            cfg = parse_point(spec, space.knobs)
+            cfg = parse_point(spec, space.knobs, axes.typers(scripts, bounds))
         except ValueError as err:
             raise SystemExit(f"FATAL: {where}: {err}")
-        extra = sorted(set(cfg) - tunable)
-        missing = sorted(tunable - set(cfg))
+        extra = sorted(set(cfg) - searched)
+        missing = sorted(searched - set(cfg))
         if extra:
             raise SystemExit(
                 f"FATAL: {where} names {', '.join(extra)}, which this study does "
@@ -810,14 +869,22 @@ def reference_trials(scripts: DomainScripts, args: argparse.Namespace,
                 f"FATAL: {where} does not name {', '.join(missing)}, which this "
                 f"study searches — an unnamed knob would be sampled and the "
                 f"reference would not be the configuration it names")
-        params, skipped, snapped = space.encode(cfg, **kw, bounds=bounds)
-        if skipped or snapped:
+        params, skipped, snapped = space.encode(
+            {k: v for k, v in cfg.items() if k not in declared}, **kw,
+            bounds=bounds)
+        # a declared axis has no grid to round to: the value is on it or not
+        off_axis = sorted(k for k in declared if cfg[k] not in declared[k])
+        params.update({k: cfg[k] for k in declared})
+        if skipped or snapped or off_axis:
             off = [f"{k} {a!r}->{u!r}" for k, (a, u) in sorted(snapped.items())]
             off += [f"{k}={cfg[k]!r} refused" for k in sorted(skipped)]
+            off += [f"{k}={cfg[k]!r} is not on the declared axis "
+                    f"{describe_axis(bounds, k)}" for k in off_axis]
             raise SystemExit(
                 f"FATAL: {where} is not on this study's space — "
-                f"{'; '.join(off)}. Widen the space (--range / --choices) so it "
-                f"contains the reference, or name the value it has")
+                f"{'; '.join(off)}. Widen the space (--range / --choices / "
+                f"--search-arg) so it contains the reference, or name the "
+                f"value it has")
         decoded = trial0_config(scripts, args, bounds, params, tunable, [],
                                 fixed_train)
         out.append((params, decoded, spec))
@@ -929,8 +996,8 @@ def make_trial(scripts: DomainScripts, args: argparse.Namespace,
     if bounds is None:
         bounds = resolve_bounds(scripts, args)
     overrides = {f: list(getattr(args, f, []) or [])
-                 for f in ("range", "choices", "derive")
-                 if getattr(args, f, None)}
+                 for f in SPACE_FLAGS if getattr(args, f, None)}
+    declared = bounds.declared if bounds is not None else {}
     # a derivation the CLI cannot express fails identically on every trial, so
     # it fails here rather than spending the whole budget proving it
     try:
@@ -943,6 +1010,8 @@ def make_trial(scripts: DomainScripts, args: argparse.Namespace,
 
     def draw(trial: optuna.Trial) -> dict:
         cfg = space.sample(trial, tunable, **sample_kw, bounds=bounds)
+        # the study's declared axes, after the family's knobs (axes.draw)
+        cfg.update(axes.draw(trial, bounds))
         # one-DOF schedule pairs: finals derived from the tuned init, so a
         # schedule can never invert (lr_final=lr/10, clip_final=clip_init/4,
         # or the study's own --derive factor, never above 1)
@@ -1003,6 +1072,12 @@ def make_trial(scripts: DomainScripts, args: argparse.Namespace,
         for k, v in fixed_train.items():
             if k in scripts.eval_args and k not in eval_assign:
                 eval_assign[k] = v
+        # a declared axis is the searching twin of a --train-arg pin, and goes
+        # to the eval script the same way: an observation mode the policy was
+        # trained on is the one it is scored on
+        for k in declared:
+            if k in scripts.eval_args and k not in eval_assign and k in cfg:
+                eval_assign[k] = cfg[k]
         eval_assign.update(fixed_eval)
         run_logged(build_cmd(scripts.eval_script, scripts.eval_args, eval_assign),
                    trial_dir / "eval.log", scripts.directory)
@@ -1123,6 +1198,7 @@ def warm_start(study: optuna.Study, scripts: DomainScripts,
         for dest, (derived, default) in promoted.items():
             mark = ("searched, and trial 0 sits at the derivation"
                     if dest in tunable
+                    or (bounds is not None and dest in bounds.declared)
                     else "outside the searched tier, held at the derivation "
                          "in every trial")
             print(f"         {dest}: derived {derived!r}, "
@@ -1130,6 +1206,9 @@ def warm_start(study: optuna.Study, scripts: DomainScripts,
         study.set_user_attr("l1_promoted",
                             {k: [repr(d), repr(f)] for k, (d, f) in promoted.items()})
     enq, skipped, snapped = space.encode(defaults, **sample_kw, bounds=bounds)
+    # each declared axis at the derivation; the launch has already refused an
+    # axis that does not list it (check_overrides)
+    enq.update(axes.centre_point(scripts, bounds))
     if enq:
         source = ("_L1_DERIVED" if scripts.l1_derived
                   else "train-script defaults")
@@ -1206,6 +1285,12 @@ def main() -> None:
 
     domain_dir = _resolve_domain_dir(args.domain)
     scripts = load_domain(domain_dir, algo=args.algo)
+    # the declared axes in the spelling a study records: typed by the train
+    # script's parser, so a joining worker's flags compare with the record by
+    # what they mean, not by how they were written
+    if args.search_arg:
+        args.search_arg = axes.canonical_search_args(
+            axes.declared_axes(scripts, args.search_arg))
 
     if args.show_space:
         fixed_train = _pins(scripts, args)
@@ -1263,6 +1348,26 @@ def main() -> None:
                    tuning_root)
 
 
+def check_declared_on_resume(study: optuna.Study,
+                             args: argparse.Namespace) -> None:
+    """A ``--n-trials`` study resumed with other declared axes than it was
+    created with is refused. A changed list would fail on optuna's first
+    suggest anyway (:func:`resolve_bounds` catches that first). A dropped
+    axis would not fail anywhere: the resumed trials would run at the
+    derivation while the earlier ones searched it, and the table would mix
+    two spaces with nothing in it to say so. An added axis is the same
+    mistake the other way round. The axes are set when a study is created,
+    and the study's ``space_overrides`` attribute says what they were."""
+    held = (study.user_attrs.get("space_overrides") or {}).get("search_arg", [])
+    given = list(getattr(args, "search_arg", []) or [])
+    if held != given:
+        raise SystemExit(
+            f"FATAL: study {study.study_name!r} was created with declared "
+            f"axes {held or 'none'}, and this launch gives {given or 'none'}. "
+            f"A study's axes are set when it is created: give the study's own "
+            f"--search-arg to resume it, or start a new study")
+
+
 def run_per_worker(args: argparse.Namespace, scripts: DomainScripts,
                    storage, storage_spec: str, study_name: str, scenario: str,
                    tuning_root: Path) -> None:
@@ -1284,12 +1389,13 @@ def run_per_worker(args: argparse.Namespace, scripts: DomainScripts,
         load_if_exists=True,
     )
     bounds = resolve_bounds(scripts, args, study)
-    if not study.trials and bounds is not None and bounds.overridden:
+    if study.trials:
+        check_declared_on_resume(study, args)
+    elif bounds is not None and (bounds.overridden or bounds.declared):
         # a --n-trials study has no record; the overrides it was created with
         # still go on it (and on every trial), so the table says its space
         study.set_user_attr("space_overrides", {
-            f: getattr(args, f) for f in ("range", "choices", "derive")
-            if getattr(args, f)})
+            f: getattr(args, f) for f in SPACE_FLAGS if getattr(args, f)})
     print_banner(study_name, storage_spec, scenario, fixed_train, fixed_eval,
                  args,
                  budget=f"{args.n_trials} trials x {args.total_timesteps} "
@@ -1408,6 +1514,10 @@ def join_study(args: argparse.Namespace, scripts: DomainScripts, scripts_for,
                 f"FATAL: study {name!r} was recorded for domain "
                 f"{record.get('domain')!r}, and this worker runs "
                 f"{scripts.prefix!r} — a pool spans one domain")
+        too_new = pool.unreadable(record)
+        if too_new:
+            raise SystemExit(f"FATAL: study {name!r} cannot be served by this "
+                             f"worker — {too_new}")
         diffs = pool.record_mismatches(args, record)
         if diffs:
             raise SystemExit(
